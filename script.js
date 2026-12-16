@@ -85,18 +85,33 @@ const products = [
 ];
 
 // ==========================================
-// HELPER FUNCTIONS
+// HELPERS AND SHOP STATE
 // ==========================================
 
 const $ = (selector, root = document) => root.querySelector(selector);
-
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const money = (pennies) =>
   new Intl.NumberFormat("en-GB", {
     style: "currency",
     currency: "GBP",
   }).format(pennies / 100);
-
 const getProduct = (id) => products.find((product) => product.id === id);
+const isColour = (name) => colours.some(([colour]) => colour === name);
+const isPet = (product) => product.id === "paw";
+
+function escapeHTML(value) {
+  return String(value).replace(
+    /[&<>"']/g,
+    (char) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[char],
+  );
+}
 
 function load(key, fallback) {
   try {
@@ -110,740 +125,406 @@ function save(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // Continue without local storage.
+    /* The shop still works during this visit. */
   }
 }
 
-// ==========================================
-// SHOPPING BAG AND WISHLIST
-// ==========================================
-
-let bag = load("earthCurveBag", []);
-let wishlist = load("earthCurveWishlist", []);
-
-bag = Array.isArray(bag)
-  ? bag.filter(
-      (item) =>
-        item &&
-        getProduct(item.id) &&
-        Number.isInteger(item.qty) &&
-        item.qty > 0 &&
-        colours.some((colour) => colour[0] === item.colour),
-    )
+const storedBag = load("earthCurveBag", []);
+let bag = Array.isArray(storedBag)
+  ? storedBag
+      .filter(
+        (item) =>
+          item &&
+          getProduct(item.id) &&
+          Number.isInteger(item.qty) &&
+          item.qty > 0 &&
+          isColour(item.colour),
+      )
+      .map((item) => ({
+        id: item.id,
+        colour: item.colour,
+        qty: item.qty,
+        petName:
+          isPet(getProduct(item.id)) && typeof item.petName === "string"
+            ? item.petName.trim().slice(0, 15)
+            : "",
+      }))
   : [];
 
-wishlist = Array.isArray(wishlist)
-  ? [...new Set(wishlist.filter((id) => getProduct(id)))]
+const storedWishlist = load("earthCurveWishlist", []);
+let wishlist = Array.isArray(storedWishlist)
+  ? [...new Set(storedWishlist.filter((id) => getProduct(id)))]
   : [];
-
 let category = "";
-
-const imageMarkup = (p, colour = p.colour) => {
-  const colourName = colour.toLowerCase().replace(/\s+/g, "-");
-
-  const imagePath =
-    colour === p.colour
-      ? p.image
-      : p.image.replace(/\.[^.]+$/, "") + "-" + colourName + ".jpg";
-
-  return `<img src="${imagePath}"
-        alt="${p.name} in ${colour}"
-        loading="lazy">`;
-};
+let sortOrder = "featured";
+let zoomDialog;
 
 // ==========================================
-// COLOUR PALETTE
+// PRODUCT IMAGES
+// ==========================================
+
+function colourImage(product, colour) {
+  return (
+    product.image.replace(/\.[^.]+$/, "") +
+    "-" +
+    colour.toLowerCase().replace(/\s+/g, "-") +
+    ".jpg"
+  );
+}
+
+function imageMarkup(product, colour = product.colour, useVariant = false) {
+  const path =
+    useVariant || colour !== product.colour
+      ? colourImage(product, colour)
+      : product.image;
+  // Only fall back to the original photo if it shows the same colour.
+  const fallback =
+    colour === product.colour && path !== product.image
+      ? ` data-fallback="${escapeHTML(product.image)}"`
+      : "";
+  return `<img src="${escapeHTML(path)}"${fallback}
+    alt="${escapeHTML(product.name + " in " + colour)}" loading="lazy">`;
+}
+
+// Embedded placeholder: no separate placeholder.svg file is required.
+const placeholder =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360" viewBox="0 0 480 360"><rect width="480" height="360" fill="#e9e1d5"/><text x="240" y="180" fill="#76695e" font-family="Georgia,serif" font-size="19" text-anchor="middle">Image unavailable</text></svg>',
+  );
+
+function handleImageError(image) {
+  if (image.dataset.fallback) {
+    const fallback = image.dataset.fallback;
+    delete image.dataset.fallback;
+    image.src = fallback;
+  } else if (image.getAttribute("src") !== placeholder) {
+    image.classList.add("image-missing");
+    image.src = placeholder;
+  }
+}
+
+function setupImageFallbacks() {
+  document.addEventListener(
+    "error",
+    (event) => {
+      if (event.target instanceof HTMLImageElement)
+        handleImageError(event.target);
+    },
+    true,
+  );
+  document.addEventListener(
+    "load",
+    (event) => {
+      if (
+        event.target instanceof HTMLImageElement &&
+        event.target.getAttribute("src") !== placeholder
+      ) {
+        event.target.classList.remove("image-missing");
+      }
+    },
+    true,
+  );
+  $$("img[src]").forEach((image) => {
+    if (image.complete && !image.naturalWidth) handleImageError(image);
+  });
+}
+
+// ==========================================
+// SIGNATURE PALETTE AND PRODUCT FILTERS
 // ==========================================
 
 function renderPalette() {
-  $("#colour-grid").innerHTML = colours
+  const grid = $("#colour-grid");
+  if (!grid) return;
+  grid.innerHTML = colours
     .map(
       ([name, hex]) => `
-            <div class="colour-option">
-
-                <div class="swatch"
-                     style="background:${hex}">
-                </div>
-
-                <p>${name}</p>
-
-            </div>
-        `,
+    <div class="colour-option">
+      <div class="swatch" style="background:${hex}"></div>
+      <p>${name}</p>
+    </div>`,
     )
     .join("");
 }
 
-// ==========================================
-// DISPLAY PRODUCTS
-// ==========================================
+function setupShopFilters() {
+  const grid = $("#product-grid");
+  if (!grid || $("#shop-filters")) return;
+  const categories = [...new Set(products.map((product) => product.category))];
+  const filters = document.createElement("div");
+  filters.id = "shop-filters";
+  filters.className = "shop-filters";
+  filters.innerHTML = `
+    <div class="filter-group">
+      <label for="filter-collection">Collection</label>
+      <select id="filter-collection">
+        <option value="">All Collections</option>
+        ${categories.map((name) => `<option value="${escapeHTML(name)}">${escapeHTML(name)}</option>`).join("")}
+      </select>
+    </div>
+    <div class="filter-group">
+      <label for="filter-sort">Sort by</label>
+      <select id="filter-sort">
+        <option value="featured">Featured</option>
+        <option value="price-low">Price: Low to High</option>
+        <option value="price-high">Price: High to Low</option>
+        <option value="name">Name: A–Z</option>
+      </select>
+    </div>`;
+  grid.before(filters);
+  $("#filter-collection").addEventListener("change", (event) => {
+    category = event.target.value;
+    renderProducts();
+  });
+  $("#filter-sort").addEventListener("change", (event) => {
+    sortOrder = event.target.value;
+    renderProducts();
+  });
+}
 
 function renderProducts() {
-  const selected = category
-    ? products.filter((product) => product.category === category)
-    : products;
-
-  $("#shop-title").textContent = category || "Featured Products";
-
-  $("#shop-description").textContent = category
-    ? "Discover our " + category.toLowerCase() + " collection."
-    : "Beautiful objects for everyday living.";
-
-  $("#show-all").hidden = !category;
-
-  $("#product-grid").innerHTML = selected.length
+  const grid = $("#product-grid");
+  if (!grid) return;
+  let selected = products.filter(
+    (product) => !category || product.category === category,
+  );
+  if (sortOrder === "price-low") selected.sort((a, b) => a.price - b.price);
+  if (sortOrder === "price-high") selected.sort((a, b) => b.price - a.price);
+  if (sortOrder === "name")
+    selected.sort((a, b) => a.name.localeCompare(b.name, "en-GB"));
+  if ($("#shop-title"))
+    $("#shop-title").textContent = category || "Featured Products";
+  if ($("#shop-description"))
+    $("#shop-description").textContent = category
+      ? "Discover our " + category.toLowerCase() + " collection."
+      : "Beautiful objects for everyday living.";
+  if ($("#show-all")) $("#show-all").hidden = !category;
+  if ($("#filter-collection")) $("#filter-collection").value = category;
+  if ($("#filter-sort")) $("#filter-sort").value = sortOrder;
+  grid.innerHTML = selected.length
     ? selected
         .map(
           (product) => `
-
-            <article class="product-card">
-
-                <div class="product-media">
-
-                    <button
-                        class="product-link product-image"
-                        data-detail="${product.id}"
-                        aria-label="View ${product.name}">
-
-                        ${imageMarkup(product)}
-
-                    </button>
-
-                    <button
-                        class="heart"
-                        data-wish="${product.id}"
-                        aria-label="Toggle favourite"
-                        aria-pressed="${wishlist.includes(product.id)}">
-
-                        ${wishlist.includes(product.id) ? "♥" : "♡"}
-
-                    </button>
-
-                </div>
-
-                <button
-                    class="product-link"
-                    data-detail="${product.id}">
-
-                    <h3>${product.name}</h3>
-
-                </button>
-
-                <p>${product.colour}</p>
-
-                <p class="price">
-                    ${money(product.price)}
-                </p>
-
-                <button
-                    class="secondary-button"
-                    data-detail="${product.id}">
-
-                    Choose Colour
-
-                </button>
-
-            </article>
-
-        `,
+    <article class="product-card">
+      <div class="product-media">
+        <button type="button" class="product-link product-image" data-detail="${product.id}" aria-label="View ${escapeHTML(product.name)}">
+          ${imageMarkup(product)}
+        </button>
+        <button type="button" class="heart" data-wish="${product.id}"
+          aria-label="${wishlist.includes(product.id) ? "Remove from" : "Add to"} wishlist: ${escapeHTML(product.name)}"
+          aria-pressed="${wishlist.includes(product.id)}">${wishlist.includes(product.id) ? "♥" : "♡"}</button>
+      </div>
+      <button type="button" class="product-link" data-detail="${product.id}"><h3>${escapeHTML(product.name)}</h3></button>
+      <p>${product.colour}</p>
+      <p class="price">${money(product.price)}</p>
+      <button type="button" class="secondary-button" data-detail="${product.id}">Choose Colour</button>
+    </article>`,
         )
         .join("")
     : '<p class="empty">This collection is coming soon.</p>';
 }
 
 // ==========================================
-// UPDATE COUNTERS
+// SHOPPING BAG AND WISHLIST
 // ==========================================
 
 function updateCounts() {
-  $("#bag-count").textContent = bag.reduce(
-    (total, item) => total + item.qty,
-    0,
-  );
-
-  $("#wishlist-count").textContent = wishlist.length;
-
-  $("#wishlist-count").hidden = !wishlist.length;
-
+  const bagCount = $("#bag-count");
+  const wishlistCount = $("#wishlist-count");
+  if (bagCount)
+    bagCount.textContent = bag.reduce((total, item) => total + item.qty, 0);
+  if (wishlistCount) {
+    wishlistCount.textContent = wishlist.length;
+    wishlistCount.hidden = !wishlist.length;
+  }
   save("earthCurveBag", bag);
-
   save("earthCurveWishlist", wishlist);
 }
 
-// ==========================================
-// SHOPPING BAG
-// ==========================================
-
 function renderBag() {
-  $("#bag-items").innerHTML = bag.length
-    ? bag
-        .map((item, index) => {
-          const product = getProduct(item.id);
-
-          return `
-
-                <article class="line-item">
-
-                  ${imageMarkup(p, item.colour)}
-
-                    <div>
-
-                        <h3>${product.name}</h3>
-
-                        <p>${item.colour}</p>
-
-                        <p class="item-price">
-                            ${money(product.price)} each
-                            ·
-                            ${money(product.price * item.qty)}
-                        </p>
-
-                        <div class="quantity">
-
-                            <button
-                                data-qty="${index}"
-                                data-delta="-1"
-                                aria-label="Decrease quantity">
-
-                                −
-
-                            </button>
-
-                            <span>${item.qty}</span>
-
-                            <button
-                                data-qty="${index}"
-                                data-delta="1"
-                                aria-label="Increase quantity">
-
-                                +
-
-                            </button>
-
-                        </div>
-
-                        <button
-                            class="text-button"
-                            data-remove="${index}">
-
-                            Remove
-
-                        </button>
-
-                    </div>
-
-                </article>
-            `;
-        })
-        .join("")
-    : '<p class="empty">Your shopping bag is empty.</p>';
-
-  const total = bag.reduce((sum, item) => {
-    const product = getProduct(item.id);
-
-    return sum + product.price * item.qty;
-  }, 0);
-
-  $("#bag-total").textContent = money(total);
-
+  const container = $("#bag-items");
+  if (container)
+    container.innerHTML = bag.length
+      ? bag
+          .map((item, index) => {
+            const product = getProduct(item.id);
+            return `<article class="line-item">
+      ${imageMarkup(product, item.colour, true)}
+      <div>
+        <h3>${escapeHTML(product.name)}</h3>
+        ${item.petName ? `<p class="bag-pet-name">Personalisation: ${escapeHTML(item.petName)}</p>` : ""}
+        <p>${escapeHTML(item.colour)}</p>
+        <p class="item-price">${money(product.price)} each · ${money(product.price * item.qty)}</p>
+        <div class="quantity">
+          <button type="button" data-qty="${index}" data-delta="-1" aria-label="Decrease quantity">−</button>
+          <span>${item.qty}</span>
+          <button type="button" data-qty="${index}" data-delta="1" aria-label="Increase quantity">+</button>
+        </div>
+        <button type="button" class="text-button" data-remove="${index}">Remove</button>
+      </div>
+    </article>`;
+          })
+          .join("")
+      : '<p class="empty">Your shopping bag is empty.</p>';
+  if ($("#bag-total"))
+    $("#bag-total").textContent = money(
+      bag.reduce(
+        (total, item) => total + getProduct(item.id).price * item.qty,
+        0,
+      ),
+    );
   updateCounts();
 }
-
-// ==========================================
-// WISHLIST
-// ==========================================
 
 function renderWishlist() {
-  $("#wishlist-items").innerHTML = wishlist.length
-    ? wishlist
-        .map((id) => {
-          const product = getProduct(id);
-
-          return `
-
-                <article class="line-item">
-
-                    ${imageMarkup(product)}
-
-                    <div>
-
-                        <h3>${product.name}</h3>
-
-                        <p class="item-price">
-                            ${money(product.price)}
-                        </p>
-
-                        <button
-                            class="text-button"
-                            data-detail="${id}">
-
-                            View Product
-
-                        </button>
-
-                        <button
-                            class="text-button"
-                            data-wish="${id}">
-
-                            Remove
-
-                        </button>
-
-                    </div>
-
-                </article>
-            `;
-        })
-        .join("")
-    : '<p class="empty">Save your favourite pieces here.</p>';
-
+  const container = $("#wishlist-items");
+  if (container)
+    container.innerHTML = wishlist.length
+      ? wishlist
+          .map((id) => {
+            const product = getProduct(id);
+            return `<article class="line-item">
+      ${imageMarkup(product)}
+      <div>
+        <h3>${escapeHTML(product.name)}</h3>
+        <p class="item-price">${money(product.price)}</p>
+        <button type="button" class="text-button" data-detail="${id}">View Product</button>
+        <button type="button" class="text-button" data-wish="${id}">Remove</button>
+      </div>
+    </article>`;
+          })
+          .join("")
+      : '<p class="empty">Save your favourite pieces here.</p>';
   updateCounts();
 }
 
-// ==========================================
-// OPEN SIDE PANELS
-// ==========================================
-
 function openDrawer(id) {
-  document.querySelectorAll("dialog[open]").forEach((dialog) => {
-    if (dialog.id !== id) {
-      dialog.close();
-    }
-  });
-
   const drawer = document.getElementById(id);
-
-  if (!drawer.open) {
-    drawer.showModal();
-  }
+  if (!drawer) return;
+  $$("dialog[open]").forEach((dialog) => {
+    if (dialog !== drawer) dialog.close();
+  });
+  if (!drawer.open) drawer.showModal();
 }
 
 // ==========================================
-// PRODUCT DETAILS
+// PRODUCT DETAILS: COLOURS AND PET NAME
 // ==========================================
 
 function showDetail(id) {
   const product = getProduct(id);
-
-  if (!product) return;
-
+  const body = $("#detail-body");
+  if (!product || !body || !$("#detail-title")) return;
   $("#detail-title").textContent = product.name;
-
-  $("#detail-body").innerHTML = `
-
-        <div class="detail-content">
-
-            <img
-                class="detail-image"
-                src="${product.image}"
-                alt="${product.name}"
-            >
-
-            <p>${product.description}</p>
-
-            <strong>${money(product.price)}</strong>
-
-            <form id="product-form">
-
-                <label for="product-colour">
-                    Colour
-                </label>
-
-                <select id="product-colour">
-
-                    ${colours
-                      .map(
-                        ([name]) => `
-
-                        <option
-                            ${name === product.colour ? "selected" : ""}>
-
-                            ${name}
-
-                        </option>
-
-                    `,
-                      )
-                      .join("")}
-
-                </select>
-
-                <label for="product-quantity">
-                    Quantity
-                </label>
-
-                <input
-                    id="product-quantity"
-                    type="number"
-                    value="1"
-                    min="1"
-                    max="99"
-                    required
-                >
-
-                <button
-                    class="primary-button full"
-                    type="submit">
-
-                    Add to Bag
-
-                </button>
-
-            </form>
-
-            <p class="small">
-                Preview product. Colours, dimensions and prices
-                are provisional.
-            </p>
-
+  const image = `<img class="detail-image" src="${escapeHTML(product.image)}"
+      alt="${escapeHTML(product.name)}" tabindex="0" role="button" aria-label="Enlarge product image">`;
+  body.innerHTML = `<div class="detail-content">
+    ${
+      isPet(product)
+        ? `<div class="pet-preview-wrapper original-pet-image">${image}
+      <span class="pet-name-preview" hidden></span></div>
+      <p class="pet-preview-note" hidden>Personalisation preview — illustrative only.</p>`
+        : image
+    }
+    <p>${escapeHTML(product.description)}</p>
+    <strong>${money(product.price)}</strong>
+    <form id="product-form">
+      <select id="product-colour" aria-label="Colour" hidden>
+        ${colours.map(([name]) => `<option value="${name}" ${name === product.colour ? "selected" : ""}>${name}</option>`).join("")}
+      </select>
+      <div class="product-palette">
+        <p>Colour: <strong class="selected-colour">${product.colour}</strong></p>
+        <div class="colour-swatches" role="group" aria-label="Choose colour">
+          ${colours
+            .map(
+              ([
+                name,
+                hex,
+              ]) => `<button type="button" class="colour-dot" data-colour="${name}"
+            title="${name}" aria-label="${name}" aria-pressed="${name === product.colour}"
+            style="--swatch: ${hex}"></button>`,
+            )
+            .join("")}
         </div>
-    `;
-
-  $("#product-form").addEventListener("submit", (event) => {
-    event.preventDefault();
-
-    const quantity = Number($("#product-quantity").value);
-
-    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) return;
-
-    const colour = $("#product-colour").value;
-
-    const existing = bag.find(
-      (item) => item.id === id && item.colour === colour,
-    );
-
-    if (existing) {
-      existing.qty += quantity;
-    } else {
-      bag.push({
-        id: id,
-        colour: colour,
-        qty: quantity,
-      });
-    }
-
-    renderBag();
-
-    openDrawer("bag");
-  });
-
-  openDrawer("product-detail");
-}
-
-// ==========================================
-// PRODUCT SEARCH
-// ==========================================
-
-function renderSearch() {
-  const query = $("#search-input").value.trim().toLowerCase();
-
-  const results = products.filter((product) =>
-    `${product.name}
-         ${product.category}
-         ${product.colour}
-         ${product.description}`
-
-      .toLowerCase()
-      .includes(query),
-  );
-
-  $("#search-results").innerHTML = results.length
-    ? results
-        .map(
-          (product) => `
-
-            <article class="line-item">
-
-                ${imageMarkup(product)}
-
-                <div>
-
-                    <button
-                        class="product-link"
-                        data-detail="${product.id}">
-
-                        <h3>${product.name}</h3>
-
-                    </button>
-
-                    <p>${money(product.price)}</p>
-
-                </div>
-
-            </article>
-
-        `,
-        )
-        .join("")
-    : '<p class="empty">No matching products.</p>';
-}
-
-// ==========================================
-// HEADER BUTTONS
-// ==========================================
-
-$("#open-bag").addEventListener("click", () => {
-  renderBag();
-
-  openDrawer("bag");
-});
-
-$("#open-wishlist").addEventListener("click", () => {
-  renderWishlist();
-
-  openDrawer("wishlist");
-});
-
-$("#open-search").addEventListener("click", () => {
-  renderSearch();
-
-  openDrawer("search");
-
-  $("#search-input").focus();
-});
-
-$("#search-input").addEventListener("input", renderSearch);
-
-$("#show-all").addEventListener("click", () => {
-  category = "";
-
-  renderProducts();
-});
-
-// ==========================================
-// COLLECTION FILTERS
-// ==========================================
-
-document
-  .querySelectorAll('a[href="#shop"]:not([data-category])')
-  .forEach((link) => {
-    link.addEventListener("click", () => {
-      category = "";
-
-      renderProducts();
-    });
-  });
-
-// ==========================================
-// BUTTON INTERACTIONS
-// ==========================================
-
-document.addEventListener("click", (event) => {
-  const element = event.target.closest(
-    "[data-category], [data-detail], [data-wish], " +
-      "[data-qty], [data-remove], [data-close]",
-  );
-
-  if (!element) return;
-
-  if (element.hasAttribute("data-category")) {
-    category = element.dataset.category;
-
-    renderProducts();
-  }
-
-  if (element.hasAttribute("data-detail")) {
-    showDetail(element.dataset.detail);
-  }
-
-  if (element.hasAttribute("data-wish")) {
-    const id = element.dataset.wish;
-
-    wishlist = wishlist.includes(id)
-      ? wishlist.filter((item) => item !== id)
-      : [...wishlist, id];
-
-    renderProducts();
-
-    renderWishlist();
-  }
-
-  if (element.hasAttribute("data-qty")) {
-    const index = Number(element.dataset.qty);
-
-    if (bag[index]) {
-      bag[index].qty += Number(element.dataset.delta);
-
-      if (bag[index].qty <= 0) {
-        bag.splice(index, 1);
-      }
-
-      renderBag();
-    }
-  }
-
-  if (element.hasAttribute("data-remove")) {
-    bag.splice(Number(element.dataset.remove), 1);
-
-    renderBag();
-  }
-
-  if (element.hasAttribute("data-close")) {
-    element.closest("dialog")?.close();
-  }
-});
-
-// ==========================================
-// CLOSE PANELS BY CLICKING OUTSIDE
-// ==========================================
-
-document.querySelectorAll("dialog").forEach((dialog) => {
-  dialog.addEventListener("click", (event) => {
-    if (event.target === dialog) {
-      const rect = dialog.getBoundingClientRect();
-
-      if (
-        event.clientX < rect.left ||
-        event.clientX > rect.right ||
-        event.clientY < rect.top ||
-        event.clientY > rect.bottom
-      ) {
-        dialog.close();
-      }
-    }
-  });
-});
-
-// ==========================================
-// IMAGE PLACEHOLDERS
-// ==========================================
-
-function checkImage(image) {
-  if (image.dataset.placeholder) return;
-
-  image.dataset.placeholder = "true";
-
-  const replace = () => {
-    image.classList.add("image-missing");
-
-    image.src = "image/placeholder.svg";
-  };
-
-  image.addEventListener("error", replace, { once: true });
-
-  if (image.complete && !image.naturalWidth) {
-    replace();
-  }
-}
-
-const imageObserver = new MutationObserver(() => {
-  document.querySelectorAll("img:not([data-placeholder])").forEach(checkImage);
-});
-
-imageObserver.observe(document.body, {
-  childList: true,
-
-  subtree: true,
-});
-
-// ==========================================
-// INITIALISE WEBSITE
-// ==========================================
-
-renderPalette();
-
-renderProducts();
-
-renderBag();
-
-renderWishlist();
-
-renderSearch();
-
-document.querySelectorAll("img").forEach(checkImage);
-
-$("#year").textContent = new Date().getFullYear();
-
-/* COLOUR PREVIEW - EARTH & CURVE */
-
-const originalShowDetail = showDetail;
-
-showDetail = function (id) {
-  originalShowDetail(id);
-
-  const product = getProduct(id);
-  const select = document.querySelector("#product-colour");
-  const image = document.querySelector(".detail-image");
-
-  if (!product || !select || !image) return;
-
-  const label = document.querySelector('label[for="product-colour"]');
-
-  if (label) label.hidden = true;
-
-  select.style.display = "none";
-
-  const palette = document.createElement("div");
-  palette.className = "product-palette";
-
-  palette.innerHTML = `
-        <p>Colour: <strong class="selected-colour">
-            ${select.value}
-        </strong></p>
-
-        <div class="colour-swatches">
-            ${colours
-              .map(
-                ([name, hex]) => `
-                <button
-                    type="button"
-                    class="colour-dot"
-                    data-colour="${name}"
-                    title="${name}"
-                    aria-label="${name}"
-                    aria-pressed="${name === select.value}"
-                    style="--swatch: ${hex}">
-                </button>
-            `,
-              )
-              .join("")}
-        </div>
-
         <p class="colour-preview-note" aria-live="polite"></p>
-    `;
-
-  select.after(palette);
-
+      </div>
+      ${
+        isPet(product)
+          ? `<div class="pet-personalisation">
+        <label for="pet-name">Personalise your bowl <span>(Optional)</span></label>
+        <input type="text" id="pet-name" placeholder="Enter your pet's name" maxlength="15" autocomplete="off">
+        <div class="personalisation-info"><span>Make it uniquely theirs.</span><span id="pet-name-count">0/15</span></div>
+      </div>`
+          : ""
+      }
+      <label for="product-quantity">Quantity</label>
+      <input id="product-quantity" type="number" value="1" min="1" max="99" required>
+      <button class="primary-button full" type="submit">Add to Bag</button>
+    </form>
+    <p class="small">Preview product. Colours, dimensions and prices are provisional.</p>
+  </div>`;
+  const form = $("#product-form", body);
+  const detailImage = $(".detail-image", body);
+  const select = $("#product-colour", form);
+  const nameInput = $("#pet-name", form);
+  const namePreview = $(".pet-name-preview", body);
+  const note = $(".colour-preview-note", body);
+  const addButton = $('button[type="submit"]', form);
   let request = 0;
   let displayedColour = product.colour;
 
-  function updatePreview(colour) {
+  function updatePetPreview() {
+    if (!nameInput || !namePreview) return;
+    const name = nameInput.value.trim();
+    namePreview.textContent = name;
+    namePreview.hidden =
+      !name || detailImage.classList.contains("image-missing");
+    $(".pet-preview-note", body).hidden = !name;
+    $("#pet-name-count", form).textContent = nameInput.value.length + "/15";
+    namePreview.classList.toggle(
+      "light-engraving",
+      /charcoal|matte-black/i.test(detailImage.src),
+    );
+    $(".pet-preview-wrapper", body).classList.toggle(
+      "original-pet-image",
+      /\/pet2\.(webp|png|jpe?g)(?:[?#].*)?$/i.test(detailImage.src),
+    );
+    namePreview.style.fontSize =
+      Math.min(4.5, 36 / Math.max(name.length, 1)) + "cqw";
+  }
+
+  function updateColour(colour) {
+    if (!isColour(colour)) return;
     const currentRequest = ++request;
-
     select.value = colour;
-
-    palette.querySelector(".selected-colour").textContent = colour;
-
-    palette.querySelectorAll(".colour-dot").forEach((button) => {
-      button.setAttribute("aria-pressed", button.dataset.colour === colour);
+    $(".selected-colour", body).textContent = colour;
+    $$(".colour-dot", body).forEach((button) => {
+      button.setAttribute(
+        "aria-pressed",
+        String(button.dataset.colour === colour),
+      );
     });
-
-    const colourName = colour.toLowerCase().replace(/\s+/g, "-");
-
-    const imagePath =
-      product.image.replace(/\.[^.]+$/, "") + "-" + colourName + ".jpg";
-
+    const path = colourImage(product, colour);
     const preview = new Image();
-
-    const note = palette.querySelector(".colour-preview-note");
-
     note.textContent = "Loading preview...";
-
+    addButton.disabled = true;
     preview.onload = () => {
-      if (currentRequest !== request) return;
-
-      image.src = imagePath;
-      image.alt = product.name + " in " + colour;
+      if (currentRequest !== request || !form.isConnected) return;
+      detailImage.classList.remove("image-missing");
+      detailImage.src = path;
+      detailImage.alt = product.name + " in " + colour;
       displayedColour = colour;
       note.textContent = "";
+      addButton.disabled = false;
+      updatePetPreview();
     };
-
     preview.onerror = () => {
-      if (currentRequest !== request) return;
-
+      if (currentRequest !== request || !form.isConnected) return;
       if (colour === product.colour) {
-        image.src = product.image;
-        image.alt = product.name;
-        displayedColour = product.colour;
+        detailImage.src = product.image;
+        detailImage.alt = product.name + " in " + colour;
+        displayedColour = colour;
         note.textContent = "";
       } else {
         note.textContent =
@@ -853,360 +534,256 @@ showDetail = function (id) {
           displayedColour +
           ".";
       }
+      addButton.disabled = false;
+      updatePetPreview();
     };
-
-    preview.src = imagePath;
+    preview.src = path;
   }
 
-  palette.querySelectorAll(".colour-dot").forEach((button) => {
-    button.addEventListener("click", () => {
-      updatePreview(button.dataset.colour);
-    });
+  $$(".colour-dot", body).forEach((button) => {
+    button.addEventListener("click", () => updateColour(button.dataset.colour));
   });
-
-  updatePreview(select.value);
-};
-
-/* PRODUCT IMAGE ZOOM */
-
-const zoomDialog = document.createElement("dialog");
-
-zoomDialog.id = "product-zoom";
-
-zoomDialog.innerHTML = `
-    <button
-        type="button"
-        class="zoom-close"
-        aria-label="Close image">
-        &times;
-    </button>
-
-    <img id="zoom-image" alt="">
-`;
-
-document.body.appendChild(zoomDialog);
-
-function openProductZoom(image) {
-  const zoomImage = document.querySelector("#zoom-image");
-
-  zoomImage.src = image.src;
-  zoomImage.alt = image.alt;
-
-  if (!zoomDialog.open) {
-    zoomDialog.showModal();
-  }
-}
-
-document.addEventListener("click", function (event) {
-  const image = event.target.closest(".detail-image");
-
-  if (image) {
-    openProductZoom(image);
-  }
-});
-
-zoomDialog.querySelector(".zoom-close").addEventListener("click", function () {
-  zoomDialog.close();
-});
-
-zoomDialog.addEventListener("click", function (event) {
-  if (event.target === zoomDialog) {
-    zoomDialog.close();
-  }
-});
-
-const showDetailWithColours = showDetail;
-
-showDetail = function (id) {
-  showDetailWithColours(id);
-
-  const image = document.querySelector(".detail-image");
-
-  if (!image) return;
-
-  image.tabIndex = 0;
-  image.setAttribute("role", "button");
-
-  image.addEventListener("keydown", function (event) {
+  nameInput?.addEventListener("input", updatePetPreview);
+  detailImage.addEventListener("load", updatePetPreview);
+  detailImage.addEventListener("click", () => openProductZoom(detailImage));
+  detailImage.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      openProductZoom(image);
+      openProductZoom(detailImage);
     }
   });
-};
-
-/* =========================================
-   PAW & CURVE - PERSONALISATION
-========================================= */
-
-const showDetailWithPersonalisation = showDetail;
-
-showDetail = function (id) {
-  showDetailWithPersonalisation(id);
-
-  const product = getProduct(id);
-  const form = document.querySelector("#product-form");
-
-  if (!product || !form) return;
-
-  const isPet = /pet2\./i.test(product.image);
-
-  if (!isPet) return;
-
-  const personalisation = document.createElement("div");
-
-  personalisation.className = "pet-personalisation";
-
-  personalisation.innerHTML = `
-        <label for="pet-name">
-            Personalise your bowl
-            <span>(Optional)</span>
-        </label>
-
-        <input
-            type="text"
-            id="pet-name"
-            placeholder="Enter your pet's name"
-            maxlength="15"
-            autocomplete="off">
-
-        <div class="personalisation-info">
-            <span>Make it uniquely theirs.</span>
-            <span id="pet-name-count">0/15</span>
-        </div>
-    `;
-
-  const quantityLabel = form.querySelector('label[for="product-quantity"]');
-
-  if (quantityLabel) {
-    quantityLabel.before(personalisation);
-  } else {
-    form.prepend(personalisation);
-  }
-
-  const nameInput = document.querySelector("#pet-name");
-
-  nameInput.addEventListener("input", function () {
-    document.querySelector("#pet-name-count").textContent =
-      nameInput.value.length + "/15";
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const qty = Number($("#product-quantity", form).value);
+    const colour = select.value;
+    const petName = nameInput ? nameInput.value.trim().slice(0, 15) : "";
+    if (
+      addButton.disabled ||
+      !isColour(colour) ||
+      !Number.isInteger(qty) ||
+      qty < 1 ||
+      qty > 99
+    )
+      return;
+    const existing = bag.find(
+      (item) =>
+        item.id === id && item.colour === colour && item.petName === petName,
+    );
+    if (existing) existing.qty += qty;
+    else bag.push({ id, colour, petName, qty });
+    renderBag();
+    openDrawer("bag");
   });
-
-  form.addEventListener(
-    "submit",
-    function (event) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-
-      const petName = nameInput.value.trim();
-
-      const colour = document.querySelector("#product-colour").value;
-
-      const qty = Number(document.querySelector("#product-quantity").value);
-
-      if (!Number.isInteger(qty) || qty < 1 || qty > 99) {
-        return;
-      }
-
-      const existing = bag.find(
-        (item) =>
-          item.id === id &&
-          item.colour === colour &&
-          (item.petName || "") === petName,
-      );
-
-      if (existing) {
-        existing.qty += qty;
-      } else {
-        bag.push({
-          id: id,
-          colour: colour,
-          petName: petName,
-          qty: qty,
-        });
-      }
-
-      renderBag();
-      openDrawer("bag");
-    },
-    true,
-  );
-};
-
-/* SHOW PERSONALISATION IN SHOPPING BAG */
-
-const renderBagWithPersonalisation = renderBag;
-
-renderBag = function () {
-  renderBagWithPersonalisation();
-
-  const bagItems = document.querySelectorAll("#bag-items .line-item");
-
-  bagItems.forEach((element, index) => {
-    const item = bag[index];
-
-    if (!item || !item.petName) return;
-
-    const title = element.querySelector("h3");
-
-    if (!title) return;
-
-    const name = document.createElement("p");
-
-    name.className = "bag-pet-name";
-
-    name.textContent = "Personalisation: " + item.petName;
-
-    title.after(name);
-  });
-};
-
-renderBag();
-
-/* =========================================
-   LIVE PET NAME PREVIEW - EARTH & CURVE
-========================================= */
-
-const showDetailWithPetName = showDetail;
-
-showDetail = function (id) {
-  showDetailWithPetName(id);
-
-  const nameInput = document.querySelector("#pet-name");
-  const image = document.querySelector(".detail-image");
-
-  if (!nameInput || !image) return;
-
-  const wrapper = document.createElement("div");
-  wrapper.className = "pet-preview-wrapper";
-
-  image.before(wrapper);
-  wrapper.appendChild(image);
-
-  const previewName = document.createElement("span");
-
-  previewName.className = "pet-name-preview";
-  previewName.hidden = true;
-
-  wrapper.appendChild(previewName);
-
-  const previewNote = document.createElement("p");
-
-  previewNote.className = "pet-preview-note";
-  previewNote.textContent = "Personalisation preview — illustrative only.";
-
-  previewNote.hidden = true;
-
-  wrapper.after(previewNote);
-
-  function updatePetPreview() {
-    const name = nameInput.value.trim();
-
-    previewName.textContent = name;
-    previewName.hidden = !name;
-    previewNote.hidden = !name;
-
-    const darkColour = /charcoal|matte-black/i.test(image.src);
-
-    previewName.classList.toggle("light-engraving", darkColour);
-
-    const originalImage = /pet2\.webp$/i.test(image.src);
-
-    wrapper.classList.toggle("original-pet-image", originalImage);
-
-    const fontSize = Math.min(4.5, 36 / Math.max(name.length, 1));
-
-    previewName.style.fontSize = fontSize + "cqw";
-  }
-
-  nameInput.addEventListener("input", updatePetPreview);
-
-  image.addEventListener("load", updatePetPreview);
-
+  openDrawer("product-detail");
   updatePetPreview();
-};
+  updateColour(product.colour);
+}
 
-/* =========================================
-   MOBILE NAVIGATION - EARTH & CURVE
-========================================= */
+// ==========================================
+// PRODUCT IMAGE ZOOM
+// ==========================================
+
+function setupZoom() {
+  zoomDialog = document.createElement("dialog");
+  zoomDialog.id = "product-zoom";
+  zoomDialog.setAttribute("aria-label", "Enlarged product image");
+  zoomDialog.innerHTML = `<button type="button" class="zoom-close" aria-label="Close image">&times;</button>
+    <img id="zoom-image" alt="">`;
+  document.body.appendChild(zoomDialog);
+  $(".zoom-close", zoomDialog).addEventListener("click", () =>
+    zoomDialog.close(),
+  );
+  zoomDialog.addEventListener("click", (event) => {
+    if (event.target === zoomDialog) zoomDialog.close();
+  });
+}
+
+function openProductZoom(image) {
+  if (!zoomDialog || image.classList.contains("image-missing")) return;
+  const zoomImage = $("#zoom-image", zoomDialog);
+  zoomImage.src = image.currentSrc || image.src;
+  zoomImage.alt = image.alt;
+  if (!zoomDialog.open) zoomDialog.showModal();
+}
+
+// ==========================================
+// PRODUCT SEARCH
+// ==========================================
+
+function renderSearch() {
+  const input = $("#search-input");
+  const container = $("#search-results");
+  if (!input || !container) return;
+  const query = input.value.trim().toLowerCase();
+  const results = products.filter((product) =>
+    `${product.name} ${product.category} ${product.colour} ${product.description}`
+      .toLowerCase()
+      .includes(query),
+  );
+  container.innerHTML = results.length
+    ? results
+        .map(
+          (product) => `
+    <article class="line-item">
+      ${imageMarkup(product)}
+      <div><button type="button" class="product-link" data-detail="${product.id}"><h3>${escapeHTML(product.name)}</h3></button>
+      <p>${money(product.price)}</p></div>
+    </article>`,
+        )
+        .join("")
+    : '<p class="empty">No matching products.</p>';
+}
+
+// ==========================================
+// MOBILE NAVIGATION
+// ==========================================
 
 function setupMobileMenu() {
-  const header = document.querySelector(".header");
-  const navbar = document.querySelector(".navbar");
-
-  if (!header || !navbar) return;
-
-  if (document.querySelector(".mobile-menu-button")) {
-    return;
-  }
-
+  const header = $(".header");
+  const navbar = $(".navbar");
+  if (!header || !navbar || $(".mobile-menu-button")) return;
   const menuButton = document.createElement("button");
-
   menuButton.type = "button";
   menuButton.className = "mobile-menu-button";
-
   navbar.id = navbar.id || "mobile-navigation";
-
-  menuButton.setAttribute("aria-label", "Open menu");
-  menuButton.setAttribute("aria-expanded", "false");
   menuButton.setAttribute("aria-controls", navbar.id);
-
-  const menuIcon = `
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 6h18 M3 12h18 M3 18h18"/>
-        </svg>
-    `;
-
-  const closeIcon = `
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M5 5l14 14 M19 5L5 19"/>
-        </svg>
-    `;
-
+  const menuIcon =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18 M3 12h18 M3 18h18"/></svg>';
+  const closeIcon =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14 M19 5L5 19"/></svg>';
   header.prepend(menuButton);
   header.classList.add("mobile-ready");
-
   function setMenu(open) {
     navbar.classList.toggle("menu-open", open);
-
     menuButton.innerHTML = open ? closeIcon : menuIcon;
-
     menuButton.setAttribute("aria-expanded", String(open));
-
     menuButton.setAttribute("aria-label", open ? "Close menu" : "Open menu");
   }
-
   setMenu(false);
-
-  menuButton.addEventListener("click", function () {
-    const isOpen = navbar.classList.contains("menu-open");
-
-    setMenu(!isOpen);
+  menuButton.addEventListener("click", () =>
+    setMenu(!navbar.classList.contains("menu-open")),
+  );
+  $$("a", navbar).forEach((link) =>
+    link.addEventListener("click", () => setMenu(false)),
+  );
+  document.addEventListener("click", (event) => {
+    if (!header.contains(event.target)) setMenu(false);
   });
-
-  navbar.querySelectorAll("a").forEach((link) => {
-    link.addEventListener("click", function () {
-      setMenu(false);
-    });
-  });
-
-  document.addEventListener("click", function (event) {
-    if (!header.contains(event.target)) {
-      setMenu(false);
-    }
-  });
-
-  document.addEventListener("keydown", function (event) {
+  document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && navbar.classList.contains("menu-open")) {
       setMenu(false);
       menuButton.focus();
     }
   });
+  const media = window.matchMedia("(max-width: 950px)");
+  if (media.addEventListener)
+    media.addEventListener("change", () => setMenu(false));
+  else if (media.addListener) media.addListener(() => setMenu(false));
+}
 
-  window
-    .matchMedia("(max-width: 950px)")
-    .addEventListener("change", function () {
-      setMenu(false);
+// ==========================================
+// BUTTON INTERACTIONS
+// ==========================================
+
+function setupInteractions() {
+  $("#open-bag")?.addEventListener("click", () => {
+    renderBag();
+    openDrawer("bag");
+  });
+  $("#open-wishlist")?.addEventListener("click", () => {
+    renderWishlist();
+    openDrawer("wishlist");
+  });
+  $("#open-search")?.addEventListener("click", () => {
+    renderSearch();
+    openDrawer("search");
+    $("#search-input")?.focus();
+  });
+  $("#search-input")?.addEventListener("input", renderSearch);
+  $("#show-all")?.addEventListener("click", () => {
+    category = "";
+    renderProducts();
+  });
+  $$('a[href="#shop"]:not([data-category])').forEach((link) => {
+    link.addEventListener("click", () => {
+      category = "";
+      renderProducts();
+    });
+  });
+  document.addEventListener("click", (event) => {
+    const element = event.target.closest?.(
+      "[data-category], [data-detail], [data-wish], [data-qty], [data-remove], [data-close]",
+    );
+    if (!element) return;
+    if (element.hasAttribute("data-category")) {
+      category = element.dataset.category;
+      renderProducts();
+    } else if (element.hasAttribute("data-detail")) {
+      showDetail(element.dataset.detail);
+    } else if (element.hasAttribute("data-wish")) {
+      const id = element.dataset.wish;
+      if (!getProduct(id)) return;
+      wishlist = wishlist.includes(id)
+        ? wishlist.filter((item) => item !== id)
+        : [...wishlist, id];
+      renderProducts();
+      renderWishlist();
+    } else if (element.hasAttribute("data-qty")) {
+      const index = Number(element.dataset.qty);
+      const delta = Number(element.dataset.delta);
+      if (bag[index] && (delta === 1 || delta === -1)) {
+        bag[index].qty += delta;
+        if (bag[index].qty <= 0) bag.splice(index, 1);
+        renderBag();
+      }
+    } else if (element.hasAttribute("data-remove")) {
+      const index = Number(element.dataset.remove);
+      if (Number.isInteger(index) && index >= 0 && index < bag.length)
+        bag.splice(index, 1);
+      renderBag();
+    } else if (element.hasAttribute("data-close")) {
+      element.closest("dialog")?.close();
+    }
+  });
+  $$("dialog")
+    .filter((dialog) => dialog.id !== "product-zoom")
+    .forEach((dialog) => {
+      dialog.addEventListener("click", (event) => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (
+          event.clientX < rect.left ||
+          event.clientX > rect.right ||
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom
+        )
+          dialog.close();
+      });
     });
 }
 
-setupMobileMenu();
+// ==========================================
+// INITIALISE WEBSITE - ONLY ONCE
+// ==========================================
+
+function initialiseWebsite() {
+  setupImageFallbacks();
+  setupShopFilters();
+  setupMobileMenu();
+  setupZoom();
+  setupInteractions();
+  renderPalette();
+  renderProducts();
+  renderBag();
+  renderWishlist();
+  renderSearch();
+  if ($("#year")) $("#year").textContent = new Date().getFullYear();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initialiseWebsite, {
+    once: true,
+  });
+} else {
+  initialiseWebsite();
+}
