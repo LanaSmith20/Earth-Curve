@@ -20,69 +20,41 @@ const colours = [
 // PRODUCTS
 // ==========================================
 
-const products = [
-  {
-    id: "luna",
-    name: "Luna Sculptural Vase",
-    category: "Vases",
-    colour: "Ivory",
-    price: 2999,
-    image: "image/vase2.jpg",
-    description: "A sculptural silhouette inspired by soft, organic curves.",
-  },
-  {
-    id: "wave",
-    name: "Wave Decorative Tray",
-    category: "Trays",
-    colour: "Terracotta",
-    price: 1999,
-    image: "image/tray2.png",
-    description:
-      "Flowing lines for jewellery, keys and everyday decorative objects.",
-  },
-  {
-    id: "terra",
-    name: "Terra Planter",
-    category: "Planters",
-    colour: "Sage",
-    price: 2499,
-    image: "image/plants.png",
-    description:
-      "An organic decorative outer pot. Use with a separate inner plant pot.",
-  },
-  {
-    id: "paw",
-    name: "Paw & Curve Bowl",
-    category: "Pets",
-    colour: "Sand",
-    price: 2499,
-    image: "image/pet2.png",
-    description:
-      "A sculptural pet bowl inspired by organic curves, featuring a delicate paw print and a timeless matte finish.",
-  },
+let products = [];
 
-  {
-    id: "aura",
-    name: "Aura Tealight Holder",
-    category: "Tealights",
-    colour: "Ivory",
-    price: 1299,
-    image: "image/tealight2.png",
-    description:
-      "A sculptural LED tealight holder with soft organic curves, designed to bring warmth and tranquillity into your home.",
-  },
+const featuredOrder = ["luna", "wave", "terra", "paw", "aura", "mushroom"];
 
-  {
-    id: "mushroom",
-    name: "Mushroom Table Lamp",
-    category: "Lighting",
-    colour: "Ivory",
-    price: 4999,
-    image: "image/lighting2.png",
-    description:
-      "A sculptural mushroom-inspired lamp featuring flowing curves and a soft, warm glow for a calm and inviting atmosphere.",
-  },
-];
+async function loadProducts() {
+  const response = await fetch("/api/products", { cache: "no-store" });
+  if (!response.ok) throw new Error(`Products API: ${response.status}`);
+  const data = await response.json();
+  if (data.success !== true || !Array.isArray(data.products)) {
+    throw new Error("Invalid products API response");
+  }
+  const seen = new Set();
+  const result = data.products.map((product) => {
+    if (
+      !product ||
+      typeof product.id !== "string" ||
+      !/^[a-zA-Z0-9_-]+$/.test(product.id) ||
+      seen.has(product.id) ||
+      !["name", "category", "colour", "image", "description"].every(
+        (key) => typeof product[key] === "string",
+      ) ||
+      !isColour(product.colour) ||
+      !Number.isSafeInteger(product.price) ||
+      product.price < 0
+    )
+      throw new Error("Invalid product data");
+    seen.add(product.id);
+    return product;
+  });
+  const rank = (id) => {
+    const index = featuredOrder.indexOf(id);
+    return index === -1 ? featuredOrder.length : index;
+  };
+  products = result.sort((a, b) => rank(a.id) - rank(b.id));
+}
 
 // ==========================================
 // HELPERS AND SHOP STATE
@@ -129,32 +101,38 @@ function save(key, value) {
   }
 }
 
-const storedBag = load("earthCurveBag", []);
-let bag = Array.isArray(storedBag)
-  ? storedBag
-      .filter(
-        (item) =>
-          item &&
-          getProduct(item.id) &&
-          Number.isInteger(item.qty) &&
-          item.qty > 0 &&
-          isColour(item.colour),
-      )
-      .map((item) => ({
-        id: item.id,
-        colour: item.colour,
-        qty: item.qty,
-        petName:
-          isPet(getProduct(item.id)) && typeof item.petName === "string"
-            ? item.petName.trim().slice(0, 15)
-            : "",
-      }))
-  : [];
+let bag = [];
+let wishlist = [];
 
-const storedWishlist = load("earthCurveWishlist", []);
-let wishlist = Array.isArray(storedWishlist)
-  ? [...new Set(storedWishlist.filter((id) => getProduct(id)))]
-  : [];
+function restoreShopState() {
+  const storedBag = load("earthCurveBag", []);
+  bag = Array.isArray(storedBag)
+    ? storedBag
+        .filter(
+          (item) =>
+            item &&
+            getProduct(item.id) &&
+            Number.isInteger(item.qty) &&
+            item.qty > 0 &&
+            isColour(item.colour),
+        )
+        .map((item) => ({
+          id: item.id,
+          colour: item.colour,
+          qty: item.qty,
+          petName:
+            isPet(getProduct(item.id)) && typeof item.petName === "string"
+              ? item.petName.trim().slice(0, 15)
+              : "",
+        }))
+    : [];
+
+  const storedWishlist = load("earthCurveWishlist", []);
+  wishlist = Array.isArray(storedWishlist)
+    ? [...new Set(storedWishlist.filter((id) => getProduct(id)))]
+    : [];
+}
+
 let category = "";
 let sortOrder = "featured";
 let zoomDialog;
@@ -766,18 +744,36 @@ function setupInteractions() {
 // INITIALISE WEBSITE - ONLY ONCE
 // ==========================================
 
-function initialiseWebsite() {
+async function initialiseWebsite() {
   setupImageFallbacks();
-  setupShopFilters();
   setupMobileMenu();
+  renderPalette();
+  if ($("#year")) $("#year").textContent = new Date().getFullYear();
+
+  const grid = $("#product-grid");
+  if (grid)
+    grid.innerHTML = '<p class="empty" role="status">Loading products...</p>';
+
+  try {
+    await loadProducts();
+  } catch (error) {
+    console.error("Earth & Curve: unable to load catalogue", error);
+    if (grid) {
+      grid.innerHTML =
+        '<p class="empty" role="alert">We are unable to load our products right now. Please refresh the page to try again.</p>';
+    }
+    // Do not overwrite the saved bag or wishlist if the API fails.
+    return;
+  }
+
+  restoreShopState();
+  setupShopFilters();
   setupZoom();
   setupInteractions();
-  renderPalette();
   renderProducts();
   renderBag();
   renderWishlist();
   renderSearch();
-  if ($("#year")) $("#year").textContent = new Date().getFullYear();
 }
 
 if (document.readyState === "loading") {
