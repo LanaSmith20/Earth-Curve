@@ -21,6 +21,76 @@ const colours = [
 // ==========================================
 
 let products = [];
+let variantsByColour = new Map();
+let variantsLoaded = false;
+
+const colourId = (name) => name.trim().toLowerCase().replace(/\s+/g, "-");
+const variantKey = (productId, colour) => productId + ":" + colourId(colour);
+
+async function loadVariants() {
+  const response = await fetch("/api/variants", { cache: "no-store" });
+  if (!response.ok) throw new Error(`Variants API: ${response.status}`);
+  const data = await response.json();
+  if (data.success !== true || !Array.isArray(data.variants)) {
+    throw new Error("Invalid variants API response");
+  }
+
+  const next = new Map();
+  data.variants.forEach((variant) => {
+    if (
+      !variant ||
+      typeof variant.product_id !== "string" ||
+      typeof variant.colour_id !== "string" ||
+      !["In Stock", "Made to Order", "Out of Stock"].includes(
+        variant.availability,
+      )
+    ) {
+      throw new Error("Invalid variant data");
+    }
+    if (
+      variant.availability === "Made to Order" &&
+      (variant.made_to_order !== true ||
+        !Number.isInteger(variant.production_days) ||
+        variant.production_days < 1)
+    ) {
+      throw new Error("Invalid production time");
+    }
+    const key = variantKey(variant.product_id, variant.colour_id);
+    if (next.has(key)) throw new Error("Duplicate variant");
+    next.set(key, variant);
+  });
+
+  variantsByColour = next;
+  variantsLoaded = true;
+}
+
+function getVariant(productId, colour) {
+  return variantsByColour.get(variantKey(productId, colour));
+}
+
+function canAddVariant(productId, colour) {
+  if (!variantsLoaded) return false;
+  const variant = getVariant(productId, colour);
+  return (
+    variant?.availability === "In Stock" ||
+    variant?.availability === "Made to Order"
+  );
+}
+
+function availabilityText(productId, colour) {
+  if (!variantsLoaded)
+    return "Availability temporarily unavailable — please refresh.";
+  const variant = getVariant(productId, colour);
+  if (!variant || variant.availability === "Out of Stock")
+    return "Out of Stock";
+  if (variant.availability === "In Stock") return "In Stock";
+  return (
+    "Made to Order · Production: up to " +
+    variant.production_days +
+    (variant.production_days === 1 ? " working day" : " working days") +
+    " (delivery time additional)"
+  );
+}
 
 const featuredOrder = ["luna", "wave", "terra", "paw", "aura", "mushroom"];
 
@@ -333,11 +403,12 @@ function renderBag() {
         <h3>${escapeHTML(product.name)}</h3>
         ${item.petName ? `<p class="bag-pet-name">Personalisation: ${escapeHTML(item.petName)}</p>` : ""}
         <p>${escapeHTML(item.colour)}</p>
+        <p class="small">${escapeHTML(availabilityText(item.id, item.colour))}</p>
         <p class="item-price">${money(product.price)} each · ${money(product.price * item.qty)}</p>
         <div class="quantity">
           <button type="button" data-qty="${index}" data-delta="-1" aria-label="Decrease quantity">−</button>
           <span>${item.qty}</span>
-          <button type="button" data-qty="${index}" data-delta="1" aria-label="Increase quantity">+</button>
+          <button type="button" data-qty="${index}" data-delta="1" aria-label="Increase quantity" ${canAddVariant(item.id, item.colour) ? "" : "disabled"}>+</button>
         </div>
         <button type="button" class="text-button" data-remove="${index}">Remove</button>
       </div>
@@ -426,6 +497,7 @@ function showDetail(id) {
             .join("")}
         </div>
         <p class="colour-preview-note" aria-live="polite"></p>
+        <p class="product-availability" role="status" aria-live="polite"></p>
       </div>
       ${
         isPet(product)
@@ -438,7 +510,7 @@ function showDetail(id) {
       }
       <label for="product-quantity">Quantity</label>
       <input id="product-quantity" type="number" value="1" min="1" max="99" required>
-      <button class="primary-button full" type="submit">Add to Bag</button>
+      <button class="primary-button full" type="submit" disabled>Add to Bag</button>
     </form>
     <p class="small">Preview product. Colours, dimensions and prices are provisional.</p>
   </div>`;
@@ -448,6 +520,7 @@ function showDetail(id) {
   const nameInput = $("#pet-name", form);
   const namePreview = $(".pet-name-preview", body);
   const note = $(".colour-preview-note", body);
+  const availabilityNote = $(".product-availability", body);
   const addButton = $('button[type="submit"]', form);
   let request = 0;
   let displayedColour = product.colour;
@@ -477,6 +550,7 @@ function showDetail(id) {
     const currentRequest = ++request;
     select.value = colour;
     $(".selected-colour", body).textContent = colour;
+    availabilityNote.textContent = availabilityText(product.id, colour);
     $$(".colour-dot", body).forEach((button) => {
       button.setAttribute(
         "aria-pressed",
@@ -494,7 +568,7 @@ function showDetail(id) {
       detailImage.alt = product.name + " in " + colour;
       displayedColour = colour;
       note.textContent = "";
-      addButton.disabled = false;
+      addButton.disabled = !canAddVariant(product.id, colour);
       updatePetPreview();
     };
     preview.onerror = () => {
@@ -512,7 +586,7 @@ function showDetail(id) {
           displayedColour +
           ".";
       }
-      addButton.disabled = false;
+      addButton.disabled = !canAddVariant(product.id, colour);
       updatePetPreview();
     };
     preview.src = path;
@@ -538,6 +612,7 @@ function showDetail(id) {
     if (
       addButton.disabled ||
       !isColour(colour) ||
+      !canAddVariant(id, colour) ||
       !Number.isInteger(qty) ||
       qty < 1 ||
       qty > 99
@@ -709,7 +784,11 @@ function setupInteractions() {
     } else if (element.hasAttribute("data-qty")) {
       const index = Number(element.dataset.qty);
       const delta = Number(element.dataset.delta);
-      if (bag[index] && (delta === 1 || delta === -1)) {
+      if (
+        bag[index] &&
+        (delta === -1 ||
+          (delta === 1 && canAddVariant(bag[index].id, bag[index].colour)))
+      ) {
         bag[index].qty += delta;
         if (bag[index].qty <= 0) bag.splice(index, 1);
         renderBag();
@@ -764,6 +843,16 @@ async function initialiseWebsite() {
     }
     // Do not overwrite the saved bag or wishlist if the API fails.
     return;
+  }
+
+  try {
+    await loadVariants();
+  } catch (error) {
+    console.error("Earth & Curve: unable to load availability", error);
+    // Keep the catalogue and saved bag available, but prevent new additions
+    // until availability can be verified.
+    variantsByColour = new Map();
+    variantsLoaded = false;
   }
 
   restoreShopState();
