@@ -420,6 +420,180 @@ function updateCounts() {
   save("earthCurveWishlist", wishlist);
 }
 
+// ==========================================
+// SERVER-VERIFIED CHECKOUT REVIEW
+// ==========================================
+
+let verifiedQuote = null;
+let quotePending = false;
+let quoteNotice = "";
+let quoteCartKey = "";
+let quoteRequestId = 0;
+let checkoutReviewButton = null;
+
+function checkoutItems() {
+  return bag.map((item) => ({
+    product_id: item.id,
+    colour_id: colourId(item.colour),
+    quantity: item.qty,
+    pet_name: item.petName || null,
+  }));
+}
+
+function bagSubtotal() {
+  return bag.reduce(
+    (total, item) => total + getProduct(item.id).price * item.qty,
+    0,
+  );
+}
+
+function syncCheckoutCart() {
+  const key = JSON.stringify(checkoutItems());
+  if (key !== quoteCartKey) {
+    quoteCartKey = key;
+    quoteRequestId++;
+    quotePending = false;
+    verifiedQuote = null;
+    quoteNotice = "";
+  }
+}
+
+function updateCheckoutReviewButton() {
+  if (!checkoutReviewButton) return;
+  checkoutReviewButton.disabled =
+    quotePending ||
+    !bag.length ||
+    !!verifiedQuote ||
+    !bag.every((item) => canAddVariant(item.id, item.colour));
+  checkoutReviewButton.textContent = quotePending
+    ? "Checking your order..."
+    : verifiedQuote
+      ? "Order verified"
+      : "Review order";
+}
+
+function renderCheckoutReview() {
+  renderBagDelivery(bagSubtotal());
+  updateCheckoutReviewButton();
+}
+
+function setupCheckoutReview() {
+  const drawer = $("#bag");
+  if (!drawer) return;
+  checkoutReviewButton = $$("button", drawer).find((button) =>
+    /^Checkout(?:\s|$)/i.test(button.textContent.trim()),
+  );
+  if (!checkoutReviewButton) return;
+  checkoutReviewButton.type = "button";
+  checkoutReviewButton.addEventListener("click", verifyCheckout);
+  updateCheckoutReviewButton();
+}
+
+async function verifyCheckout() {
+  syncCheckoutCart();
+  if (
+    quotePending ||
+    !bag.length ||
+    !bag.every((item) => canAddVariant(item.id, item.colour))
+  )
+    return;
+
+  const items = checkoutItems();
+  if (
+    items.length > 30 ||
+    items.some(
+      (item) =>
+        !Number.isInteger(item.quantity) ||
+        item.quantity < 1 ||
+        item.quantity > 99,
+    )
+  ) {
+    quoteNotice = "Please adjust the quantities in your bag before continuing.";
+    renderCheckoutReview();
+    return;
+  }
+
+  const currentRequest = ++quoteRequestId;
+  const currentKey = quoteCartKey;
+  quotePending = true;
+  verifiedQuote = null;
+  quoteNotice = "";
+  renderCheckoutReview();
+
+  try {
+    const response = await fetch("/api/quote", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({ items }),
+    });
+
+    if (currentRequest !== quoteRequestId || currentKey !== quoteCartKey)
+      return;
+
+    if (!response.ok) {
+      quoteNotice =
+        response.status === 400
+          ? "Please check the quantities and availability of your items."
+          : "We could not verify your order. Please try again.";
+      return;
+    }
+
+    const result = await response.json();
+    if (currentRequest !== quoteRequestId || currentKey !== quoteCartKey)
+      return;
+
+    if (
+      result.success !== true ||
+      result.currency !== "GBP" ||
+      !["subtotal", "shipping_cost", "total"].every(
+        (field) => Number.isSafeInteger(result[field]) && result[field] >= 0,
+      ) ||
+      result.total !== result.subtotal + result.shipping_cost ||
+      !Array.isArray(result.items) ||
+      result.items.length !== items.length
+    ) {
+      throw new Error("Invalid checkout quote");
+    }
+
+    const pricesMatch = result.items.every((line, index) => {
+      const item = bag[index];
+      return (
+        line.product_id === item.id &&
+        line.colour_name === item.colour &&
+        line.quantity === item.qty &&
+        line.unit_price === getProduct(item.id).price &&
+        (line.pet_name || "") === (item.petName || "")
+      );
+    });
+
+    if (
+      !pricesMatch ||
+      result.subtotal !== bagSubtotal() ||
+      (storeSettings &&
+        result.shipping_cost !==
+          calculateShipping(bagSubtotal(), true, storeSettings))
+    ) {
+      quoteNotice =
+        "Your order details have changed. Please refresh the page and review your bag.";
+      return;
+    }
+
+    verifiedQuote = result;
+    quoteNotice = "Order total verified. Secure payment is not available yet.";
+  } catch (error) {
+    if (currentRequest !== quoteRequestId || currentKey !== quoteCartKey)
+      return;
+    console.error("Earth & Curve: unable to verify checkout", error);
+    quoteNotice = "We could not verify your order. Please try again.";
+  } finally {
+    if (currentRequest === quoteRequestId && currentKey === quoteCartKey) {
+      quotePending = false;
+      renderCheckoutReview();
+    }
+  }
+}
+
 function renderBagDelivery(subtotal) {
   const subtotalElement = $("#bag-total");
   const drawer = $("#bag");
@@ -439,7 +613,9 @@ function renderBagDelivery(subtotal) {
     else subtotalElement.parentElement.after(summary);
   }
 
-  const shipping = calculateShipping(subtotal, bag.length > 0, storeSettings);
+  const shipping = verifiedQuote
+    ? verifiedQuote.shipping_cost
+    : calculateShipping(subtotal, bag.length > 0, storeSettings);
   const deliveryLabel = !bag.length
     ? "—"
     : shipping === null
@@ -447,7 +623,11 @@ function renderBagDelivery(subtotal) {
       : shipping === 0
         ? "Free"
         : money(shipping);
-  const estimatedTotal = shipping === null ? "—" : money(subtotal + shipping);
+  const estimatedTotal = verifiedQuote
+    ? money(verifiedQuote.total)
+    : shipping === null
+      ? "—"
+      : money(subtotal + shipping);
   const threshold = storeSettings?.free_shipping_threshold;
   const freeDeliveryNote =
     threshold !== null &&
@@ -463,13 +643,15 @@ function renderBagDelivery(subtotal) {
       <span>Standard UK delivery</span><span>${deliveryLabel}</span>
     </div>
     <div style="display:flex;justify-content:space-between;gap:.75rem;font-weight:600;">
-      <span>Estimated total</span><strong>${estimatedTotal}</strong>
+      <span>${verifiedQuote ? "Verified total" : "Estimated total"}</span><strong>${estimatedTotal}</strong>
     </div>
     ${freeDeliveryNote}
+    ${quoteNotice ? `<p class="small">${escapeHTML(quoteNotice)}</p>` : ""}
   `;
 }
 
 function renderBag() {
+  syncCheckoutCart();
   const container = $("#bag-items");
   if (container)
     container.innerHTML = bag.length
@@ -495,12 +677,10 @@ function renderBag() {
           })
           .join("")
       : '<p class="empty">Your shopping bag is empty.</p>';
-  const subtotal = bag.reduce(
-    (total, item) => total + getProduct(item.id).price * item.qty,
-    0,
-  );
+  const subtotal = bagSubtotal();
   if ($("#bag-total")) $("#bag-total").textContent = money(subtotal);
   renderBagDelivery(subtotal);
+  updateCheckoutReviewButton();
   updateCounts();
 }
 
@@ -939,6 +1119,7 @@ async function initialiseWebsite() {
   ]);
 
   restoreShopState();
+  setupCheckoutReview();
   setupShopFilters();
   setupZoom();
   setupInteractions();
