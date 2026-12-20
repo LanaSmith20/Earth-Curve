@@ -23,6 +23,36 @@ const colours = [
 let products = [];
 let variantsByColour = new Map();
 let variantsLoaded = false;
+let storeSettings = null;
+
+async function loadStoreSettings() {
+  const response = await fetch("/api/settings", { cache: "no-store" });
+  if (!response.ok) throw new Error(`Settings API: ${response.status}`);
+  const data = await response.json();
+  const settings = data.settings;
+  if (
+    data.success !== true ||
+    !settings ||
+    settings.currency !== "GBP" ||
+    !Number.isSafeInteger(settings.shipping_cost) ||
+    settings.shipping_cost < 0 ||
+    (settings.free_shipping_threshold !== null &&
+      (!Number.isSafeInteger(settings.free_shipping_threshold) ||
+        settings.free_shipping_threshold < 0))
+  ) {
+    throw new Error("Invalid store settings");
+  }
+  storeSettings = settings;
+}
+
+function calculateShipping(subtotal, hasItems, settings) {
+  if (!hasItems) return 0;
+  if (!settings) return null;
+  const threshold = settings.free_shipping_threshold;
+  return threshold !== null && subtotal >= threshold
+    ? 0
+    : settings.shipping_cost;
+}
 
 const colourId = (name) => name.trim().toLowerCase().replace(/\s+/g, "-");
 const variantKey = (productId, colour) => productId + ":" + colourId(colour);
@@ -390,6 +420,55 @@ function updateCounts() {
   save("earthCurveWishlist", wishlist);
 }
 
+function renderBagDelivery(subtotal) {
+  const subtotalElement = $("#bag-total");
+  const drawer = $("#bag");
+  if (!subtotalElement || !drawer) return;
+
+  let summary = $("#bag-delivery-summary", drawer);
+  if (!summary) {
+    summary = document.createElement("div");
+    summary.id = "bag-delivery-summary";
+    summary.setAttribute("aria-live", "polite");
+    summary.style.cssText = "display:grid;gap:.4rem;margin:.6rem 0 1rem;";
+
+    const oldNote = $$("p", drawer).find(
+      (p) => p.textContent.trim() === "Delivery calculated at checkout.",
+    );
+    if (oldNote) oldNote.replaceWith(summary);
+    else subtotalElement.parentElement.after(summary);
+  }
+
+  const shipping = calculateShipping(subtotal, bag.length > 0, storeSettings);
+  const deliveryLabel = !bag.length
+    ? "—"
+    : shipping === null
+      ? "Calculated at checkout"
+      : shipping === 0
+        ? "Free"
+        : money(shipping);
+  const estimatedTotal = shipping === null ? "—" : money(subtotal + shipping);
+  const threshold = storeSettings?.free_shipping_threshold;
+  const freeDeliveryNote =
+    threshold !== null &&
+    threshold !== undefined &&
+    threshold > 0 &&
+    bag.length > 0 &&
+    subtotal < threshold
+      ? `<p class="small">Free UK delivery on orders of ${money(threshold)} or more.</p>`
+      : "";
+
+  summary.innerHTML = `
+    <div style="display:flex;justify-content:space-between;gap:.75rem;">
+      <span>Standard UK delivery</span><span>${deliveryLabel}</span>
+    </div>
+    <div style="display:flex;justify-content:space-between;gap:.75rem;font-weight:600;">
+      <span>Estimated total</span><strong>${estimatedTotal}</strong>
+    </div>
+    ${freeDeliveryNote}
+  `;
+}
+
 function renderBag() {
   const container = $("#bag-items");
   if (container)
@@ -416,13 +495,12 @@ function renderBag() {
           })
           .join("")
       : '<p class="empty">Your shopping bag is empty.</p>';
-  if ($("#bag-total"))
-    $("#bag-total").textContent = money(
-      bag.reduce(
-        (total, item) => total + getProduct(item.id).price * item.qty,
-        0,
-      ),
-    );
+  const subtotal = bag.reduce(
+    (total, item) => total + getProduct(item.id).price * item.qty,
+    0,
+  );
+  if ($("#bag-total")) $("#bag-total").textContent = money(subtotal);
+  renderBagDelivery(subtotal);
   updateCounts();
 }
 
@@ -845,15 +923,20 @@ async function initialiseWebsite() {
     return;
   }
 
-  try {
-    await loadVariants();
-  } catch (error) {
-    console.error("Earth & Curve: unable to load availability", error);
-    // Keep the catalogue and saved bag available, but prevent new additions
-    // until availability can be verified.
-    variantsByColour = new Map();
-    variantsLoaded = false;
-  }
+  await Promise.all([
+    loadVariants().catch((error) => {
+      console.error("Earth & Curve: unable to load availability", error);
+      // Keep the catalogue and saved bag available, but prevent new additions
+      // until availability can be verified.
+      variantsByColour = new Map();
+      variantsLoaded = false;
+    }),
+    loadStoreSettings().catch((error) => {
+      console.error("Earth & Curve: unable to load delivery settings", error);
+      // Never display an invented shipping price if settings cannot be loaded.
+      storeSettings = null;
+    }),
+  ]);
 
   restoreShopState();
   setupShopFilters();
