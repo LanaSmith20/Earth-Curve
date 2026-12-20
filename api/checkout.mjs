@@ -172,7 +172,7 @@ export async function POST(request) {
     // Create a Stripe-hosted session using the validated price.
     const params = new URLSearchParams();
     params.set("mode", "payment");
-    params.set("payment_method_types[0]", "card");
+    params.set("allowed_payment_method_types[0]", "card");
     params.set("locale", "en-GB");
     params.set("adaptive_pricing[enabled]", "false");
     params.set("success_url", SITE_URL + "/?checkout=test-complete");
