@@ -48,6 +48,22 @@ export async function POST(request) {
       !supabaseUrl ||
       !supabaseKey
     ) {
+      console.error(
+        "CHECKOUT_CONFIG_DIAGNOSTIC " +
+          JSON.stringify({
+            stripe_test_key_present: Boolean(stripeKey),
+            stripe_test_key_format_ok: Boolean(
+              stripeKey?.startsWith("sk_test_"),
+            ),
+            checkout_test_token_present: Boolean(testToken),
+            checkout_test_token_format_ok: Boolean(
+              testToken && /^[a-f0-9]{64}$/i.test(testToken),
+            ),
+            supabase_url_present: Boolean(supabaseUrl),
+            supabase_key_present: Boolean(supabaseKey),
+          }),
+      );
+
       return json(
         {
           success: false,
