@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-const STAGE = "earth_curve_sandbox_orders";
+const ORDER_STAGE = "earth_curve_sandbox_orders";
+const STOCK_STAGE = "earth_curve_sandbox_stock";
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
 const SIGNATURE_TOLERANCE_SECONDS = 300;
 
@@ -106,7 +107,8 @@ export async function POST(request) {
 
     if (
       event.type !== "checkout.session.completed" &&
-      event.type !== "checkout.session.async_payment_succeeded"
+      event.type !== "checkout.session.async_payment_succeeded" &&
+      event.type !== "checkout.session.expired"
     ) {
       return json({ received: true, ignored: true });
     }
@@ -115,7 +117,12 @@ export async function POST(request) {
 
     // Old sandbox sessions were created before cart snapshots existed.
     // Do not turn those older payments into incomplete orders.
-    if (eventSession?.metadata?.integration_stage !== STAGE) {
+    const stage = eventSession?.metadata?.integration_stage;
+    if (stage !== ORDER_STAGE && stage !== STOCK_STAGE) {
+      return json({ received: true, ignored: true });
+    }
+
+    if (event.type === "checkout.session.expired" && stage !== STOCK_STAGE) {
       return json({ received: true, ignored: true });
     }
 
@@ -156,11 +163,66 @@ export async function POST(request) {
       session.object !== "checkout.session" ||
       session.livemode !== false ||
       session.mode !== "payment" ||
-      session.metadata?.integration_stage !== STAGE ||
-      session.currency !== "gbp" ||
-      session.status !== "complete"
+      session.metadata?.integration_stage !== stage ||
+      session.currency !== "gbp"
     ) {
       throw new Error("Unexpected sandbox session");
+    }
+
+    const supabaseHeaders = {
+      apikey: supabaseKey,
+      "Content-Type": "application/json",
+    };
+
+    if (!supabaseKey.startsWith("sb_secret_")) {
+      supabaseHeaders.Authorization = `Bearer ${supabaseKey}`;
+    }
+
+    // Release only an authentic, directly verified expired and unpaid
+    // session. Never release merely on a browser cancellation.
+    if (event.type === "checkout.session.expired") {
+      if (
+        session.status !== "expired" ||
+        session.payment_status !== "unpaid" ||
+        session.payment_intent?.status === "succeeded"
+      ) {
+        throw new Error("Unexpected sandbox expiry state");
+      }
+
+      const releasedResponse = await fetch(
+        `${supabaseUrl.replace(/\/$/, "")}/rest/v1/rpc/release_test_checkout`,
+        {
+          method: "POST",
+          headers: supabaseHeaders,
+          cache: "no-store",
+          body: JSON.stringify({ p_session_id: sessionId }),
+        },
+      );
+
+      const released = await releasedResponse.json().catch(() => null);
+
+      if (
+        !releasedResponse.ok ||
+        released?.success !== true ||
+        released?.test_mode !== true ||
+        typeof released.released !== "boolean"
+      ) {
+        console.error("Sandbox stock release failed", {
+          status: releasedResponse.status,
+          code: released?.code,
+        });
+        return json({ received: false }, 500);
+      }
+
+      return json({
+        received: true,
+        test_mode: true,
+        released: released.released,
+      });
+    }
+
+    if (session.status !== "complete") {
+      throw new Error("Unexpected sandbox session status");
     }
 
     // Delayed payment methods can complete Checkout before payment.
@@ -229,15 +291,6 @@ export async function POST(request) {
       country: address.country,
     };
 
-    const supabaseHeaders = {
-      apikey: supabaseKey,
-      "Content-Type": "application/json",
-    };
-
-    if (!supabaseKey.startsWith("sb_secret_")) {
-      supabaseHeaders.Authorization = `Bearer ${supabaseKey}`;
-    }
-
     // The database checks the saved quote, locks it against duplicates,
     // and writes the sandbox order and its items in one transaction.
     const dbResponse = await fetch(
@@ -293,4 +346,3 @@ export async function POST(request) {
     return json({ received: false }, 500);
   }
 }
-
