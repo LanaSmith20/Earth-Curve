@@ -153,8 +153,21 @@ export async function POST(request) {
       quote.total <= 0 ||
       !quote.items.every(
         (line) =>
+          typeof line.product_id === "string" &&
+          Number.isSafeInteger(line.variant_id) &&
+          line.variant_id > 0 &&
+          typeof line.sku === "string" &&
+          line.sku.length > 0 &&
           typeof line.product_name === "string" &&
+          line.product_name.length > 0 &&
           typeof line.colour_name === "string" &&
+          line.colour_name.length > 0 &&
+          (line.pet_name == null ||
+            (typeof line.pet_name === "string" &&
+              line.pet_name.length <= 15)) &&
+          (line.production_days == null ||
+            (Number.isInteger(line.production_days) &&
+              line.production_days >= 0)) &&
           Number.isSafeInteger(line.unit_price) &&
           line.unit_price >= 0 &&
           Number.isInteger(line.quantity) &&
@@ -179,7 +192,7 @@ export async function POST(request) {
     params.set("cancel_url", SITE_URL + "/?checkout=test-cancelled#shop");
     params.set("shipping_address_collection[allowed_countries][0]", "GB");
     params.set("phone_number_collection[enabled]", "true");
-    params.set("metadata[integration_stage]", "earth_curve_sandbox");
+    params.set("metadata[integration_stage]", "earth_curve_sandbox_orders");
 
     quote.items.forEach((line, index) => {
       const prefix = `line_items[${index}]`;
@@ -248,6 +261,30 @@ export async function POST(request) {
       checkoutUrl.hostname !== "checkout.stripe.com"
     ) {
       throw new Error("Unexpected Stripe checkout URL");
+    }
+
+    // Persist the server-verified quote before giving the checkout URL
+    // to the tester. Never write to live orders or real stock here.
+    const snapshotResponse = await fetch(
+      `${supabaseUrl.replace(/\/$/, "")}/rest/v1/checkout_test_sessions`,
+      {
+        method: "POST",
+        headers: { ...supabaseHeaders, Prefer: "return=minimal" },
+        cache: "no-store",
+        body: JSON.stringify({
+          stripe_session_id: session.id,
+          quote,
+        }),
+      },
+    );
+
+    if (!snapshotResponse.ok) {
+      const error = await snapshotResponse.json().catch(() => null);
+      console.error("Sandbox cart snapshot failed", {
+        status: snapshotResponse.status,
+        code: error?.code,
+      });
+      throw new Error("Unable to save sandbox cart");
     }
 
     return json({
