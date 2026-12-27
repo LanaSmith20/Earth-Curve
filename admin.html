@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, nofollow">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+    <title>Administration | Earth &amp; Curve</title>
+    <style>
+        :root {
+            --paper: #fdfbf7; --cream: #f8f5ee; --ink: #41342b;
+            --muted: #76695e; --line: #ded7ca; --accent: #725441;
+            --sage: #e5ebe1; --green: #3f6248; --sand: #eee5d8;
+            --white: #fffefa; --red: #963c35;
+            --serif: Georgia, "Times New Roman", serif;
+            --sans: "Segoe UI", Arial, sans-serif;
+        }
+        * { box-sizing: border-box; }
+        html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+        body { margin: 0; background: var(--cream); color: var(--ink); font: 15px/1.55 var(--sans); }
+        [hidden] { display: none !important; }
+        button, input, select { font: inherit; }
+        button, a { -webkit-tap-highlight-color: transparent; }
+        button { cursor: pointer; }
+        button:disabled { cursor: wait; opacity: .65; }
+        button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+            outline: 2px solid var(--accent); outline-offset: 3px;
+        }
+        a { color: inherit; text-decoration: none; }
+        h1, h2, h3, p { margin: 0; }
+        h1, h2, h3 { font-family: var(--serif); font-weight: 400; line-height: 1.2; }
+        .brand { font: 21px/1.3 var(--serif); letter-spacing: .13em; text-transform: uppercase; white-space: nowrap; }
+        .brand-sub { display: block; color: var(--muted); font-size: 11px; letter-spacing: .14em; margin-top: 7px; text-transform: uppercase; }
+        .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border: 1px solid #d8cfbe; background: #f1e9da; color: #705638; font-size: 11px; font-weight: 650; border-radius: 30px; white-space: nowrap; }
+        .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #aa8051; }
+        .btn { min-height: 42px; padding: 9px 17px; border: 1px solid var(--accent); border-radius: 3px; background: var(--accent); color: white; font-weight: 600; }
+        .btn:hover:not(:disabled) { background: #604534; }
+        .btn-quiet { background: transparent; color: var(--accent); border-color: #cfc3b3; }
+        .btn-quiet:hover:not(:disabled) { background: #eee6da; }
+        .error { color: var(--red); font-size: 14px; }
+        .muted { color: var(--muted); }
+        .small { font-size: 12px; }
+        .label { display: block; font-weight: 600; font-size: 13px; margin-bottom: 7px; }
+        input, select { color: var(--ink); border: 1px solid #cec3b5; background: var(--white); min-height: 43px; padding: 10px 12px; border-radius: 3px; }
+        input { width: 100%; }
+        .login-shell { min-height: 100vh; display: grid; place-items: center; padding: 30px 18px; }
+        .login-card { width: min(100%, 450px); background: var(--white); text-align: center; border: 1px solid var(--line); box-shadow: 0 16px 55px #41342b0b; padding: 43px 38px; }
+        .login-card .pill { margin: 24px auto 18px; }
+        .login-card h1 { font-size: 33px; margin-bottom: 11px; }
+        .login-card form { text-align: left; margin-top: 29px; }
+        .field { margin-bottom: 18px; }
+        .login-card .btn { width: 100%; margin: 4px 0 14px; }
+        .login-card .back { display: inline-block; color: var(--muted); margin-top: 20px; font-size: 13px; text-decoration: underline; text-underline-offset: 4px; }
+        .layout { display: grid; grid-template-columns: 240px minmax(0,1fr); max-width: 1660px; margin: 0 auto; min-height: 100vh; }
+        .sidebar { background: #eee8dd; border-right: 1px solid var(--line); padding: 34px 22px 24px; position: sticky; top: 0; align-self: start; min-height: 100vh; display: flex; flex-direction: column; gap: 35px; }
+        .sidebar .brand { font-size: 17px; }
+        .nav { display: flex; flex-direction: column; gap: 6px; }
+        .nav a { padding: 12px 14px; border-radius: 4px; font-weight: 600; color: #5b4a3d; }
+        .nav a:hover, .nav a:focus-visible { background: #e0d7c8; }
+        .sidebar-foot { margin-top: auto; padding-top: 20px; border-top: 1px solid #d8cfbe; display: grid; gap: 14px; }
+        .sidebar-foot a { text-decoration: underline; text-underline-offset: 4px; font-size: 13px; color: var(--muted); }
+        .main { min-width: 0; padding: 35px clamp(20px,4vw,60px) 50px; }
+        .top { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 15px; margin-bottom: 31px; }
+        .top h1 { font-size: clamp(30px,4vw,44px); margin-bottom: 7px; }
+        .top-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .section { margin-top: 36px; }
+        .section-head { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 14px; margin-bottom: 15px; }
+        .section-head h2 { font-size: 29px; }
+        .section-head p { margin-top: 5px; font-size: 13px; color: var(--muted); }
+        .metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 14px; }
+        .metric { padding: 23px 20px; background: var(--white); border: 1px solid var(--line); border-radius: 4px; }
+        .metric strong { display: block; font: 32px/1.2 var(--serif); margin: 10px 0 6px; overflow-wrap: anywhere; }
+        .metric span { display: block; }
+        .metric-label { color: #695b4e; font-size: 13px; font-weight: 600; }
+        .metric-note { color: var(--muted); font-size: 12px; }
+        .inventory-note { margin-top: 13px; display: flex; flex-wrap: wrap; gap: 20px; padding: 12px 0; font-size: 13px; color: var(--muted); }
+        .inventory-note strong { color: var(--ink); }
+        .panel { border: 1px solid var(--line); background: var(--white); border-radius: 4px; overflow: hidden; }
+        .toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 14px; padding: 18px; border-bottom: 1px solid var(--line); }
+        .toolbar .search-field { flex: 1 1 220px; min-width: 0; }
+        .toolbar .filter-field { flex: 0 1 220px; }
+        .toolbar select { width: 100%; }
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; white-space: normal; }
+        th { padding: 13px 15px; font-size: 11px; color: var(--muted); font-weight: 700; background: #f4f0e8; white-space: nowrap; text-transform: uppercase; letter-spacing: .045em; }
+        td { padding: 15px; border-top: 1px solid #eee9e0; vertical-align: top; }
+        .number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .badge { display: inline-block; padding: 4px 9px; border-radius: 20px; color: #6f553c; background: var(--sand); font-size: 11px; font-weight: 650; white-space: nowrap; }
+        .badge.good { color: var(--green); background: var(--sage); }
+        .badge.neutral { color: #6a635a; background: #eeeae5; }
+        .badge.warn { background: #f5e5db; color: #8a4d37; }
+        .sku { color: var(--muted); font-size: 11px; display: block; margin-top: 4px; overflow-wrap: anywhere; }
+        .product { min-width: 155px; }
+        .order-title { font-weight: 650; }
+        details { min-width: 160px; }
+        summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+        .line-list { margin: 10px 0 0; padding-left: 17px; font-size: 12px; min-width: 180px; }
+        .line-list li + li { margin-top: 8px; }
+        .line-list .muted { display: block; }
+        .empty { padding: 25px; text-align: center; color: var(--muted); }
+        .panel-foot { border-top: 1px solid var(--line); color: var(--muted); padding: 13px 18px; font-size: 12px; }
+        .status-line { min-height: 20px; margin-bottom: 15px; font-size: 13px; color: var(--muted); }
+        .status-line.error { color: var(--red); }
+        .initial { padding: 48px 22px; text-align: center; }
+        .initial .btn { margin-top: 15px; }
+        @media(max-width: 1100px) { .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+        @media(max-width: 780px) {
+            .layout { display: block; }
+            .sidebar { position: static; min-height: auto; padding: 20px; border-right: 0; border-bottom: 1px solid var(--line); gap: 18px; }
+            .nav { flex-direction: row; flex-wrap: wrap; gap: 2px; }
+            .nav a { font-size: 13px; padding: 8px 12px; }
+            .sidebar-foot { margin: 0; padding-top: 13px; display: flex; justify-content: space-between; align-items: center; }
+            .main { padding: 25px 16px 36px; }
+            .top { margin-bottom: 20px; }
+        }
+        @media(max-width: 440px) {
+            .metrics { gap: 8px; }
+            .metric { padding: 16px 12px; }
+            .metric strong { font-size: 26px; }
+            .login-card { padding: 32px 22px; }
+            .toolbar .filter-field { flex: 1 1 100%; }
+        }
+    </style>
+    <script src="/admin.js?v=1" defer></script>
+</head>
+<body>
+    <section class="login-shell" id="initial-view">
+        <div class="initial">
+            <div class="brand">Earth &amp; Curve</div>
+            <p class="muted" id="initial-status" role="status">Checking your session…</p>
+            <button type="button" class="btn btn-quiet" id="retry-button" hidden>Try again</button>
+            <noscript><p class="error">Please enable JavaScript to use the administration panel.</p></noscript>
+        </div>
+    </section>
+
+    <main class="login-shell" id="login-view" hidden>
+        <section class="login-card">
+            <div class="brand">Earth &amp; Curve</div>
+            <span class="brand-sub">Private administration</span>
+            <span class="pill">Sandbox · Test data</span>
+            <h1>Welcome back</h1>
+            <p class="muted">Sign in to your administrator account.</p>
+            <form id="login-form" method="post">
+                <div class="field">
+                    <label class="label" for="email">Email address</label>
+                    <input id="email" type="email" autocomplete="username" maxlength="254" required>
+                </div>
+                <div class="field">
+                    <label class="label" for="password">Password</label>
+                    <input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
+                </div>
+                <button class="btn" id="login-button" type="submit">Sign in</button>
+                <p class="error" id="login-error" role="alert"></p>
+            </form>
+            <a href="/" class="back">Return to Earth &amp; Curve</a>
+        </section>
+    </main>
+
+    <div class="layout" id="dashboard-view" hidden>
+        <aside class="sidebar">
+            <div><div class="brand">Earth &amp; Curve</div><span class="brand-sub">Administration</span></div>
+            <nav class="nav" aria-label="Administration">
+                <a href="#overview">Overview</a>
+                <a href="#orders">Orders</a>
+                <a href="#inventory">Inventory</a>
+            </nav>
+            <div class="sidebar-foot">
+                <a href="/">View storefront</a>
+                <button class="btn btn-quiet" id="logout-button" type="button">Sign out</button>
+            </div>
+        </aside>
+        <main class="main">
+            <header class="top" id="overview">
+                <div><h1>Store overview</h1></div>
+                <div class="top-actions">
+                    <span class="pill">Sandbox · Test data</span>
+                    <button class="btn btn-quiet" id="refresh-button" type="button">Refresh data</button>
+                </div>
+            </header>
+            <p class="status-line" id="dashboard-status" role="status"></p>
+            <section class="metrics" aria-label="Store summary">
+                <article class="metric"><span class="metric-label">Paid test revenue</span><strong id="metric-revenue">—</strong><span class="metric-note">Includes delivery</span></article>
+                <article class="metric"><span class="metric-label">Paid test orders</span><strong id="metric-paid">—</strong><span class="metric-note" id="metric-total">—</span></article>
+                <article class="metric"><span class="metric-label">Awaiting fulfilment</span><strong id="metric-processing">—</strong><span class="metric-note">Processing orders</span></article>
+                <article class="metric"><span class="metric-label">Production required</span><strong id="metric-production">—</strong><span class="metric-note">Processing orders with lead times</span></article>
+            </section>
+            <div class="inventory-note">
+                <span><strong id="metric-variants">—</strong> test variants</span>
+                <span><strong id="metric-ready">—</strong> ready units available</span>
+                <span><strong id="metric-reserved">—</strong> reserved units</span>
+            </div>
+
+            <section class="section" id="orders">
+                <div class="section-head">
+                    <div><h2>Recent orders</h2><p>Latest 50 sandbox orders. Read-only.</p></div>
+                </div>
+                <div class="panel">
+                    <div class="toolbar">
+                        <div class="search-field">
+                            <label class="label" for="order-search">Search orders</label>
+                            <input type="search" id="order-search" placeholder="Order number, product or SKU">
+                        </div>
+                        <div class="filter-field">
+                            <label class="label" for="order-filter">Order filter</label>
+                            <select id="order-filter">
+                                <option value="all">All orders</option>
+                                <option value="processing">Processing</option>
+                                <option value="paid">Paid</option>
+                                <option value="production">Production required</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead><tr><th>Order</th><th>Date</th><th>Items</th><th>Payment</th><th>Status</th><th class="number">Total</th></tr></thead>
+                            <tbody id="order-rows"></tbody>
+                        </table>
+                    </div>
+                    <p class="panel-foot" id="order-count" role="status"></p>
+                </div>
+            </section>
+
+            <section class="section" id="inventory">
+                <div class="section-head">
+                    <div><h2>Test inventory</h2><p>Physical, reserved and available stock for each variant.</p></div>
+                </div>
+                <div class="panel">
+                    <div class="toolbar">
+                        <div class="search-field">
+                            <label class="label" for="inventory-search">Search inventory</label>
+                            <input id="inventory-search" type="search" placeholder="Product, colour or SKU">
+                        </div>
+                        <div class="filter-field">
+                            <label class="label" for="inventory-filter">Availability</label>
+                            <select id="inventory-filter">
+                                <option value="all">All variants</option>
+                                <option value="ready">Ready stock</option>
+                                <option value="reserved">Reserved stock</option>
+                                <option value="made">Made to order</option>
+                                <option value="out">Unavailable</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead><tr><th>Product / SKU</th><th>Colour</th><th class="number">Physical</th><th class="number">Reserved</th><th class="number">Available</th><th>Production</th></tr></thead>
+                            <tbody id="inventory-rows"></tbody>
+                        </table>
+                    </div>
+                    <p class="panel-foot" id="inventory-count" role="status"></p>
+                </div>
+            </section>
+        </main>
+    </div>
+</body>
+</html>
