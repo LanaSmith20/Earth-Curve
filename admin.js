@@ -15,6 +15,8 @@ const dateTime = new Intl.DateTimeFormat("en-GB", {
 });
 let dashboard = null;
 let busy = false;
+let inventoryFresh = false;
+let stockEditor = null;
 
 function number(value) {
   return Number.isFinite(value) ? integer.format(value) : "—";
@@ -68,12 +70,21 @@ function setBusy(value) {
     "login-button",
     "refresh-button",
     "logout-button",
+    "stock-save",
+    "stock-cancel",
   ]) {
     el(id).disabled = value;
+  }
+  el("stock-quantity").disabled = value;
+  for (const button of document.querySelectorAll(".stock-edit-button")) {
+    button.disabled = value || !inventoryFresh;
   }
 }
 function clearData() {
   dashboard = null;
+  inventoryFresh = false;
+  closeStockEditor();
+  stockNotice("");
   el("order-rows").replaceChildren();
   el("inventory-rows").replaceChildren();
   el("order-count").textContent = "";
@@ -265,9 +276,19 @@ function renderInventory() {
         node("span", i.production_days + " working day lead time", "sku"),
       );
     }
+    const edit = node(
+      "button",
+      "Edit stock",
+      "btn btn-quiet stock-edit-button",
+    );
+    edit.type = "button";
+    edit.setAttribute("aria-label", "Edit stock for " + (i.sku || "variant"));
+    edit.disabled = busy || !inventoryFresh;
+    edit.addEventListener("click", () => openStockEditor(i));
+    cell(row, edit);
     target.append(row);
   }
-  if (!variants.length) emptyRow(target, 6, "No matching test variants.");
+  if (!variants.length) emptyRow(target, 7, "No matching test variants.");
   el("inventory-count").textContent =
     "Showing " +
     number(variants.length) +
@@ -278,6 +299,7 @@ function renderInventory() {
 
 function render(data) {
   dashboard = data;
+  inventoryFresh = true;
   const s = data.summary;
   el("metric-revenue").textContent = price(s.paid_total_gbp);
   el("metric-paid").textContent = number(s.paid_orders);
@@ -292,11 +314,12 @@ function render(data) {
   renderInventory();
   show("dashboard");
   dashboardStatus(
-    "Last updated " + date(new Date().toISOString()) + " · Read-only",
+    "Last updated " + date(new Date().toISOString()) + " · Sandbox",
   );
 }
 
 async function loadDashboard(afterLogin = false) {
+  inventoryFresh = false;
   try {
     const { response, data } = await api();
     if ([401, 403].includes(response.status)) {
@@ -320,10 +343,14 @@ async function loadDashboard(afterLogin = false) {
       throw new Error("Dashboard unavailable");
     }
     render(data);
+    return true;
   } catch {
     const message = "Could not load test data. Please try again.";
     if (dashboard)
-      dashboardStatus(message + " Showing the last loaded data.", true);
+      dashboardStatus(
+        message + " Stock editing is paused until data refreshes.",
+        true,
+      );
     else if (afterLogin) showLogin(message);
     else {
       el("initial-status").textContent = message;
@@ -336,6 +363,7 @@ async function loadDashboard(afterLogin = false) {
 async function refresh() {
   if (busy) return;
   setBusy(true);
+  stockNotice("");
   dashboardStatus("Refreshing test data…");
   try {
     await loadDashboard();
@@ -343,6 +371,154 @@ async function refresh() {
     setBusy(false);
   }
 }
+
+function stockNotice(message, error = false) {
+  const status = el("stock-notice");
+  status.textContent = message;
+  status.classList.toggle("error", error);
+}
+
+function closeStockEditor() {
+  stockEditor = null;
+  if (el("stock-dialog").open) el("stock-dialog").close();
+  el("stock-quantity").value = "";
+  el("stock-error").textContent = "";
+}
+
+function openStockEditor(item) {
+  if (
+    busy ||
+    !inventoryFresh ||
+    !item.sku ||
+    !Number.isInteger(item.stock_on_hand) ||
+    !Number.isInteger(item.reserved_stock)
+  )
+    return;
+  stockEditor = {
+    sku: item.sku,
+    expected_stock: item.stock_on_hand,
+    expected_reserved: item.reserved_stock,
+  };
+  stockNotice("");
+  el("stock-product").textContent =
+    (item.product_name || "Product") + " · " + (item.colour_name || "—");
+  el("stock-sku").textContent = item.sku;
+  el("stock-physical").textContent = number(item.stock_on_hand);
+  el("stock-reserved").textContent = number(item.reserved_stock);
+  el("stock-quantity").min = String(item.reserved_stock);
+  el("stock-quantity").value = String(item.stock_on_hand);
+  el("stock-error").textContent = "";
+  el("stock-dialog").showModal();
+  el("stock-quantity").focus();
+  el("stock-quantity").select();
+}
+
+el("stock-cancel").addEventListener("click", () => {
+  if (!busy) closeStockEditor();
+});
+el("stock-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  if (!busy) closeStockEditor();
+});
+
+el("stock-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (busy || !inventoryFresh || !stockEditor) return;
+  const editor = { ...stockEditor };
+  const value = el("stock-quantity").value.trim();
+  const newStock = Number(value);
+  if (
+    !value ||
+    !Number.isInteger(newStock) ||
+    newStock < 0 ||
+    newStock > 10000
+  ) {
+    el("stock-error").textContent =
+      "Enter a whole stock quantity from 0 to 10,000.";
+    return;
+  }
+  if (newStock < editor.expected_reserved) {
+    el("stock-error").textContent =
+      "Physical stock cannot be lower than reserved stock.";
+    return;
+  }
+  setBusy(true);
+  el("stock-save").textContent = "Saving…";
+  el("stock-error").textContent = "";
+  try {
+    const { response, data } = await api("POST", {
+      action: "stock_update",
+      ...editor,
+      new_stock: newStock,
+    });
+    if ([401, 403].includes(response.status)) {
+      showLogin(
+        "Your session ended or access was denied. Please sign in again.",
+      );
+      return;
+    }
+
+    if (
+      response.ok &&
+      data?.success === true &&
+      data.test_mode === true &&
+      data.sku === editor.sku &&
+      data.stock_on_hand === newStock
+    ) {
+      closeStockEditor();
+      const refreshed = await loadDashboard();
+      if (dashboard) {
+        stockNotice(
+          data.changed
+            ? editor.sku +
+                ": saved " +
+                number(newStock) +
+                " physical units." +
+                (refreshed ? "" : " Refresh data to see the new stock.")
+            : "No change was needed.",
+          !refreshed,
+        );
+      }
+      return;
+    }
+
+    closeStockEditor();
+    const refreshed = await loadDashboard();
+    if (dashboard) {
+      const messages = {
+        stock_changed: "Stock changed while you were editing.",
+        below_reserved: "Reserved stock is protected.",
+        variant_not_found: "This variant is no longer available.",
+        invalid_stock: "The stock quantity was not accepted.",
+      };
+      const message =
+        data?.code && Object.hasOwn(messages, data.code)
+          ? messages[data.code]
+          : "Could not confirm the stock update.";
+      stockNotice(
+        message +
+          (refreshed
+            ? " Review the latest quantities before editing again."
+            : " Refresh data before trying again."),
+        true,
+      );
+    }
+  } catch {
+    closeStockEditor();
+    const refreshed = await loadDashboard();
+    if (dashboard)
+      stockNotice(
+        "Could not confirm the stock update." +
+          (refreshed
+            ? " Check the current quantity before trying again."
+            : " Refresh data before trying again."),
+        true,
+      );
+  } finally {
+    el("stock-save").textContent = "Save stock";
+    setBusy(false);
+  }
+});
 
 el("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();

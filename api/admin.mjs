@@ -1,4 +1,4 @@
-// Earth & Curve - private, read-only SANDBOX administration.
+// Earth & Curve - private SANDBOX administration with stock editing.
 // Save this file as api/admin.mjs. No dependencies or secrets in this file.
 const SITE_ORIGIN = "https://earth-curve-sigma.vercel.app";
 const COOKIE_NAME = "__Host-earthcurve-admin";
@@ -125,8 +125,104 @@ export async function GET(request) {
   }
 }
 
+// Only the isolated sandbox inventory may be edited. The database checks the
+// signed user identity and locks the inventory row while saving the change.
+async function updateStock(request, body) {
+  const token = sessionToken(request);
+  if (!token) return fail("Please sign in.", 401);
+
+  if (
+    typeof body.sku !== "string" ||
+    body.sku.length < 1 ||
+    body.sku.length > 120 ||
+    !Number.isInteger(body.expected_stock) ||
+    body.expected_stock < 0 ||
+    body.expected_stock > 2147483647 ||
+    !Number.isInteger(body.expected_reserved) ||
+    body.expected_reserved < 0 ||
+    body.expected_reserved > 2147483647 ||
+    !Number.isInteger(body.new_stock) ||
+    body.new_stock < 0 ||
+    body.new_stock > 10000
+  ) {
+    return fail("Enter a whole stock quantity from 0 to 10,000.", 400);
+  }
+
+  try {
+    const response = await supabase(
+      config(),
+      "/rest/v1/rpc/earth_curve_admin_set_test_stock",
+      {
+        p_sku: body.sku,
+        p_expected_stock: body.expected_stock,
+        p_expected_reserved: body.expected_reserved,
+        p_new_stock: body.new_stock,
+      },
+      token,
+    );
+
+    if ([401, 403].includes(response.status)) {
+      return fail("Your session has expired or access was denied.", 401, true);
+    }
+    if (!response.ok) throw new Error("Stock update unavailable");
+    const data = await response.json();
+    if (data?.test_mode !== true) throw new Error("Unexpected stock response");
+
+    if (data.success === false) {
+      const problems = {
+        invalid_stock: [400, "Enter a whole stock quantity from 0 to 10,000."],
+        variant_not_found: [404, "This variant is no longer available."],
+        stock_changed: [
+          409,
+          "Stock changed since you opened the editor. Review the latest quantities.",
+        ],
+        below_reserved: [
+          409,
+          "Physical stock cannot be lower than reserved stock.",
+        ],
+      };
+      const problem = Object.hasOwn(problems, data.code)
+        ? problems[data.code]
+        : null;
+      if (!problem) throw new Error("Unexpected stock response");
+      return json(
+        { success: false, test_mode: true, code: data.code, error: problem[1] },
+        problem[0],
+      );
+    }
+
+    if (
+      data.success !== true ||
+      data.sku !== body.sku ||
+      data.stock_on_hand !== body.new_stock ||
+      data.reserved_stock !== body.expected_reserved ||
+      data.available_stock !== body.new_stock - body.expected_reserved ||
+      data.available_stock < 0 ||
+      data.changed !== (body.new_stock !== body.expected_stock)
+    ) {
+      throw new Error("Unexpected stock adjustment");
+    }
+    return json({
+      success: true,
+      test_mode: true,
+      sku: data.sku,
+      changed: data.changed,
+      stock_on_hand: data.stock_on_hand,
+      reserved_stock: data.reserved_stock,
+      available_stock: data.available_stock,
+    });
+  } catch {
+    // A timeout could happen after the database committed the update.
+    // The UI reloads the inventory rather than attempting a blind retry.
+    return fail(
+      "Could not confirm the stock update. Refresh before retrying.",
+      503,
+    );
+  }
+}
+
 export async function POST(request) {
-  // Prevent a third-party website from signing the user in or out.
+  // Reject third-party login, logout and inventory-change requests.
   if (
     request.headers.get("origin") !== SITE_ORIGIN ||
     ["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site"))
@@ -151,6 +247,8 @@ export async function POST(request) {
   } catch {
     return fail("Invalid request.", 400);
   }
+
+  if (body?.action === "stock_update") return updateStock(request, body);
 
   if (body?.action === "logout") {
     try {
