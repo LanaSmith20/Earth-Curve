@@ -1,4 +1,4 @@
-// Earth & Curve - private SANDBOX administration with stock editing.
+// Earth & Curve - private SANDBOX administration with stock and order management.
 // Save this file as api/admin.mjs. No dependencies or secrets in this file.
 const SITE_ORIGIN = "https://earth-curve-sigma.vercel.app";
 const COOKIE_NAME = "__Host-earthcurve-admin";
@@ -221,8 +221,93 @@ async function updateStock(request, body) {
   }
 }
 
+// Advance one existing PAID test order by one permitted stage.
+// The RPC checks the admin identity, payment and current status again.
+async function updateOrder(request, body) {
+  const token = sessionToken(request);
+  if (!token) return fail("Please sign in.", 401);
+
+  const transitions = {
+    processing: ["in_production", "ready_to_dispatch"],
+    in_production: ["ready_to_dispatch"],
+    ready_to_dispatch: ["shipped"],
+    shipped: ["delivered"],
+  };
+  if (
+    !Number.isSafeInteger(body.order_number) ||
+    body.order_number < 1 ||
+    typeof body.expected_status !== "string" ||
+    typeof body.new_status !== "string" ||
+    !Object.hasOwn(transitions, body.expected_status) ||
+    !transitions[body.expected_status].includes(body.new_status)
+  ) {
+    return fail("Invalid order status change.", 400);
+  }
+
+  try {
+    const response = await supabase(
+      config(),
+      "/rest/v1/rpc/earth_curve_admin_set_test_order_status",
+      {
+        p_order_number: body.order_number,
+        p_expected_status: body.expected_status,
+        p_new_status: body.new_status,
+      },
+      token,
+    );
+    if ([401, 403].includes(response.status)) {
+      return fail("Your session has expired or access was denied.", 401, true);
+    }
+    if (!response.ok) throw new Error("Order update unavailable");
+    const data = await response.json();
+    if (data?.test_mode !== true) throw new Error("Unexpected order response");
+
+    if (data.success === false) {
+      const problems = {
+        invalid_order_status: [400, "Invalid order status change."],
+        order_not_found: [404, "This test order was not found."],
+        order_not_paid: [409, "Only paid orders can be progressed."],
+        order_changed: [
+          409,
+          "The order status has changed. Review the latest status.",
+        ],
+        invalid_transition: [409, "This is not the next permitted stage."],
+      };
+      const problem = Object.hasOwn(problems, data.code)
+        ? problems[data.code]
+        : null;
+      if (!problem) throw new Error("Unexpected order response");
+      return json(
+        { success: false, test_mode: true, code: data.code, error: problem[1] },
+        problem[0],
+      );
+    }
+    if (
+      data.success !== true ||
+      data.order_number !== body.order_number ||
+      data.previous_status !== body.expected_status ||
+      data.status !== body.new_status ||
+      !Array.isArray(data.next_statuses)
+    ) {
+      throw new Error("Unexpected order status response");
+    }
+    return json({
+      success: true,
+      test_mode: true,
+      order_number: data.order_number,
+      previous_status: data.previous_status,
+      status: data.status,
+    });
+  } catch {
+    return fail(
+      "Could not confirm the order update. Refresh before retrying.",
+      503,
+    );
+  }
+}
+
 export async function POST(request) {
-  // Reject third-party login, logout and inventory-change requests.
+  // Reject third-party login, logout, stock and order changes.
   if (
     request.headers.get("origin") !== SITE_ORIGIN ||
     ["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site"))
@@ -249,6 +334,7 @@ export async function POST(request) {
   }
 
   if (body?.action === "stock_update") return updateStock(request, body);
+  if (body?.action === "order_update") return updateOrder(request, body);
 
   if (body?.action === "logout") {
     try {

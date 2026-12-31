@@ -15,8 +15,9 @@ const dateTime = new Intl.DateTimeFormat("en-GB", {
 });
 let dashboard = null;
 let busy = false;
-let inventoryFresh = false;
+let dashboardFresh = false;
 let stockEditor = null;
+let orderEditor = null;
 
 function number(value) {
   return Number.isFinite(value) ? integer.format(value) : "—";
@@ -72,19 +73,25 @@ function setBusy(value) {
     "logout-button",
     "stock-save",
     "stock-cancel",
+    "order-save",
+    "order-cancel",
   ]) {
     el(id).disabled = value;
   }
   el("stock-quantity").disabled = value;
-  for (const button of document.querySelectorAll(".stock-edit-button")) {
-    button.disabled = value || !inventoryFresh;
+  for (const button of document.querySelectorAll(
+    ".stock-edit-button, .order-edit-button",
+  )) {
+    button.disabled = value || !dashboardFresh;
   }
 }
 function clearData() {
   dashboard = null;
-  inventoryFresh = false;
+  dashboardFresh = false;
   closeStockEditor();
+  closeOrderEditor();
   stockNotice("");
+  orderNotice("");
   el("order-rows").replaceChildren();
   el("inventory-rows").replaceChildren();
   el("order-count").textContent = "";
@@ -138,9 +145,33 @@ async function api(method = "GET", body) {
 
 function requiresProduction(order) {
   return (
-    order.status === "processing" &&
+    order.payment_status === "paid" &&
+    ["processing", "in_production"].includes(order.status) &&
     (order.items || []).some((item) => Number(item.production_days) > 0)
   );
+}
+function orderLabel(status) {
+  return status === "delivered" ? "Completed" : human(status);
+}
+const orderActions = Object.freeze({
+  in_production: "Start production",
+  ready_to_dispatch: "Mark ready",
+  shipped: "Mark shipped",
+  delivered: "Complete order",
+});
+function editableNext(order) {
+  if (
+    order.payment_status !== "paid" ||
+    !Number.isSafeInteger(order.order_number) ||
+    order.order_number < 1 ||
+    !Array.isArray(order.next_statuses) ||
+    order.next_statuses.length !== 1
+  )
+    return null;
+  const next = order.next_statuses[0];
+  return typeof next === "string" && Object.hasOwn(orderActions, next)
+    ? next
+    : null;
 }
 function searchable(value) {
   return String(value ?? "").toLocaleLowerCase("en-GB");
@@ -151,7 +182,17 @@ function renderOrders() {
   const query = searchable(el("order-search").value.trim()).replace(/^#/, "");
   const filter = el("order-filter").value;
   const orders = dashboard.orders.filter((o) => {
-    if (filter === "processing" && o.status !== "processing") return false;
+    if (
+      [
+        "processing",
+        "in_production",
+        "ready_to_dispatch",
+        "shipped",
+        "delivered",
+      ].includes(filter) &&
+      o.status !== filter
+    )
+      return false;
     if (filter === "paid" && o.payment_status !== "paid") return false;
     if (filter === "production" && !requiresProduction(o)) return false;
     const combined = [
@@ -212,17 +253,39 @@ function renderOrders() {
     const status = cell(
       row,
       badge(
-        human(order.status),
-        order.status === "processing" ? "" : "neutral",
+        orderLabel(order.status),
+        ["ready_to_dispatch", "shipped", "delivered"].includes(order.status)
+          ? "good"
+          : ["processing", "in_production"].includes(order.status)
+            ? ""
+            : "neutral",
       ),
     );
-    if (requiresProduction(order)) {
+    if (order.status === "processing" && requiresProduction(order)) {
       status.append(node("span", "Production required", "sku"));
     }
     cell(row, price(order.total, order.currency), "number");
+    const next = editableNext(order);
+    if (next) {
+      const action = node(
+        "button",
+        orderActions[next],
+        "btn btn-quiet order-edit-button",
+      );
+      action.type = "button";
+      action.setAttribute(
+        "aria-label",
+        orderActions[next] + " for order " + order.order_number,
+      );
+      action.disabled = busy || !dashboardFresh;
+      action.addEventListener("click", () => openOrderEditor(order, next));
+      cell(row, action);
+    } else {
+      cell(row, "—", "muted");
+    }
     target.append(row);
   }
-  if (!orders.length) emptyRow(target, 6, "No matching test orders.");
+  if (!orders.length) emptyRow(target, 7, "No matching test orders.");
   el("order-count").textContent =
     "Showing " +
     number(orders.length) +
@@ -283,7 +346,7 @@ function renderInventory() {
     );
     edit.type = "button";
     edit.setAttribute("aria-label", "Edit stock for " + (i.sku || "variant"));
-    edit.disabled = busy || !inventoryFresh;
+    edit.disabled = busy || !dashboardFresh;
     edit.addEventListener("click", () => openStockEditor(i));
     cell(row, edit);
     target.append(row);
@@ -299,7 +362,7 @@ function renderInventory() {
 
 function render(data) {
   dashboard = data;
-  inventoryFresh = true;
+  dashboardFresh = true;
   const s = data.summary;
   el("metric-revenue").textContent = price(s.paid_total_gbp);
   el("metric-paid").textContent = number(s.paid_orders);
@@ -319,7 +382,7 @@ function render(data) {
 }
 
 async function loadDashboard(afterLogin = false) {
-  inventoryFresh = false;
+  dashboardFresh = false;
   try {
     const { response, data } = await api();
     if ([401, 403].includes(response.status)) {
@@ -348,7 +411,7 @@ async function loadDashboard(afterLogin = false) {
     const message = "Could not load test data. Please try again.";
     if (dashboard)
       dashboardStatus(
-        message + " Stock editing is paused until data refreshes.",
+        message + " Editing is paused until data refreshes.",
         true,
       );
     else if (afterLogin) showLogin(message);
@@ -364,6 +427,7 @@ async function refresh() {
   if (busy) return;
   setBusy(true);
   stockNotice("");
+  orderNotice("");
   dashboardStatus("Refreshing test data…");
   try {
     await loadDashboard();
@@ -388,7 +452,7 @@ function closeStockEditor() {
 function openStockEditor(item) {
   if (
     busy ||
-    !inventoryFresh ||
+    !dashboardFresh ||
     !item.sku ||
     !Number.isInteger(item.stock_on_hand) ||
     !Number.isInteger(item.reserved_stock)
@@ -423,7 +487,7 @@ el("stock-dialog").addEventListener("cancel", (event) => {
 
 el("stock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (busy || !inventoryFresh || !stockEditor) return;
+  if (busy || !dashboardFresh || !stockEditor) return;
   const editor = { ...stockEditor };
   const value = el("stock-quantity").value.trim();
   const newStock = Number(value);
@@ -516,6 +580,115 @@ el("stock-form").addEventListener("submit", async (event) => {
       );
   } finally {
     el("stock-save").textContent = "Save stock";
+    setBusy(false);
+  }
+});
+
+function orderNotice(message, error = false) {
+  const status = el("order-notice");
+  status.textContent = message;
+  status.classList.toggle("error", error);
+}
+
+function closeOrderEditor() {
+  orderEditor = null;
+  if (el("order-dialog").open) el("order-dialog").close();
+}
+
+function openOrderEditor(order, next) {
+  if (busy || !dashboardFresh || editableNext(order) !== next) return;
+  orderEditor = {
+    order_number: order.order_number,
+    expected_status: order.status,
+    new_status: next,
+  };
+  orderNotice("");
+  el("order-dialog-number").textContent = "Order #" + order.order_number;
+  el("order-current").textContent = orderLabel(order.status);
+  el("order-next").textContent = orderLabel(next);
+  el("order-dialog").showModal();
+  el("order-cancel").focus();
+}
+
+el("order-cancel").addEventListener("click", () => {
+  if (!busy) closeOrderEditor();
+});
+el("order-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  if (!busy) closeOrderEditor();
+});
+
+el("order-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (busy || !dashboardFresh || !orderEditor) return;
+  const editor = { ...orderEditor };
+  setBusy(true);
+  el("order-save").textContent = "Saving…";
+  try {
+    const { response, data } = await api("POST", {
+      action: "order_update",
+      ...editor,
+    });
+    if ([401, 403].includes(response.status)) {
+      showLogin(
+        "Your session ended or access was denied. Please sign in again.",
+      );
+      return;
+    }
+    closeOrderEditor();
+    const refreshed = await loadDashboard();
+    if (dashboard) {
+      if (
+        response.ok &&
+        data?.success === true &&
+        data.test_mode === true &&
+        data.order_number === editor.order_number &&
+        data.previous_status === editor.expected_status &&
+        data.status === editor.new_status
+      ) {
+        orderNotice(
+          "Order #" +
+            editor.order_number +
+            " updated to " +
+            orderLabel(editor.new_status) +
+            "." +
+            (refreshed ? "" : " Refresh to see the new status."),
+          !refreshed,
+        );
+      } else {
+        const messages = {
+          order_changed: "The order was updated while you were editing.",
+          order_not_paid: "Only paid orders can be progressed.",
+          order_not_found: "This test order was not found.",
+          invalid_transition: "That is not the permitted next stage.",
+          invalid_order_status: "The order change was not accepted.",
+        };
+        const message =
+          data?.code && Object.hasOwn(messages, data.code)
+            ? messages[data.code]
+            : "Could not confirm the order update.";
+        orderNotice(
+          message +
+            (refreshed
+              ? " Review the latest status before trying again."
+              : " Refresh data before trying again."),
+          true,
+        );
+      }
+    }
+  } catch {
+    closeOrderEditor();
+    const refreshed = await loadDashboard();
+    if (dashboard)
+      orderNotice(
+        "Could not confirm the order update." +
+          (refreshed
+            ? " Check the current status before trying again."
+            : " Refresh data before trying again."),
+        true,
+      );
+  } finally {
+    el("order-save").textContent = "Confirm change";
     setBusy(false);
   }
 });
