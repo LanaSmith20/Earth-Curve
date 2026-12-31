@@ -18,6 +18,10 @@ let busy = false;
 let dashboardFresh = false;
 let stockEditor = null;
 let orderEditor = null;
+let catalog = null;
+let catalogFresh = false;
+let catalogEditor = null;
+let catalogIdEdited = false;
 
 function number(value) {
   return Number.isFinite(value) ? integer.format(value) : "—";
@@ -75,10 +79,17 @@ function setBusy(value) {
     "stock-cancel",
     "order-save",
     "order-cancel",
+    "catalog-save",
+    "catalog-cancel",
   ]) {
     el(id).disabled = value;
   }
   el("stock-quantity").disabled = value;
+  el("catalog-add").disabled = value || !catalogFresh;
+  el("catalog-fields").disabled = value;
+  for (const button of document.querySelectorAll(".catalog-edit-button")) {
+    button.disabled = value || !catalogFresh;
+  }
   for (const button of document.querySelectorAll(
     ".stock-edit-button, .order-edit-button",
   )) {
@@ -90,6 +101,13 @@ function clearData() {
   dashboardFresh = false;
   closeStockEditor();
   closeOrderEditor();
+  closeCatalogEditor();
+  catalog = null;
+  catalogFresh = false;
+  el("catalog-rows").replaceChildren();
+  el("catalog-count").textContent = "";
+  catalogNotice("");
+  el("catalog-add").disabled = true;
   stockNotice("");
   orderNotice("");
   el("order-rows").replaceChildren();
@@ -121,7 +139,7 @@ function dashboardStatus(message, error = false) {
   status.classList.toggle("error", error);
 }
 
-async function api(method = "GET", body) {
+async function api(method = "GET", body, view = "") {
   const options = {
     method,
     credentials: "same-origin",
@@ -133,7 +151,10 @@ async function api(method = "GET", body) {
     options.headers = { "Content-Type": "application/json" };
     options.body = JSON.stringify(body);
   }
-  const response = await fetch("/api/admin", options);
+  const response = await fetch(
+    view === "catalog" ? "/api/admin?view=catalog" : "/api/admin",
+    options,
+  );
   let data;
   try {
     data = await response.json();
@@ -382,6 +403,7 @@ function render(data) {
 }
 
 async function loadDashboard(afterLogin = false) {
+  catalogFresh = false;
   dashboardFresh = false;
   try {
     const { response, data } = await api();
@@ -406,7 +428,8 @@ async function loadDashboard(afterLogin = false) {
       throw new Error("Dashboard unavailable");
     }
     render(data);
-    return true;
+    await loadCatalog();
+    return Boolean(dashboard);
   } catch {
     const message = "Could not load test data. Please try again.";
     if (dashboard)
@@ -428,6 +451,7 @@ async function refresh() {
   setBusy(true);
   stockNotice("");
   orderNotice("");
+  catalogNotice("");
   dashboardStatus("Refreshing test data…");
   try {
     await loadDashboard();
@@ -689,6 +713,350 @@ el("order-form").addEventListener("submit", async (event) => {
       );
   } finally {
     el("order-save").textContent = "Confirm change";
+    setBusy(false);
+  }
+});
+
+// Private catalogue draft workspace, independent of checkout and inventory.
+function catalogNotice(message, error = false) {
+  const status = el("catalog-notice");
+  status.textContent = message;
+  status.classList.toggle("error", error);
+}
+
+function localImage(value) {
+  return (
+    typeof value === "string" &&
+    /^\/?image\/[a-z0-9][a-z0-9 _./-]*\.(png|jpg|jpeg|webp|avif|gif)$/i.test(
+      value,
+    ) &&
+    !value.includes("..") &&
+    !value.includes("//")
+  );
+}
+
+function renderCatalog() {
+  if (!catalog) return;
+  const q = searchable(el("catalog-search").value.trim());
+  const drafts = catalog.drafts.filter((d) =>
+    [d.name, d.id, d.category].map(searchable).join(" ").includes(q),
+  );
+  const target = el("catalog-rows");
+  target.replaceChildren();
+  for (const draft of drafts) {
+    const row = node("tr");
+    const product = node("div", null, "catalog-product");
+    const thumb = node("div", null, "catalog-thumb");
+    const placeholder = node("span", "No photo", "catalog-thumb-placeholder");
+    thumb.append(placeholder);
+    if (localImage(draft.image)) {
+      const img = node("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.hidden = true;
+      img.addEventListener("load", () => {
+        img.hidden = false;
+        placeholder.hidden = true;
+      });
+      img.addEventListener("error", () => {
+        img.hidden = true;
+        placeholder.hidden = false;
+      });
+      img.src = "/" + draft.image.replace(/^\//, "");
+      thumb.append(img);
+    }
+    const info = node("div");
+    info.append(node("strong", draft.name), node("span", draft.id, "sku"));
+    product.append(thumb, info);
+    cell(row, product);
+    cell(row, draft.category || "—");
+    cell(row, price(draft.price), "number");
+    cell(
+      row,
+      number(Array.isArray(draft.colour_ids) ? draft.colour_ids.length : 0),
+    );
+    cell(
+      row,
+      badge(
+        draft.source_product_id ? "Copied from shop" : "New draft",
+        "neutral",
+      ),
+    );
+    const edit = node(
+      "button",
+      "Edit draft",
+      "btn btn-quiet catalog-edit-button",
+    );
+    edit.type = "button";
+    edit.disabled = !catalogFresh || busy;
+    edit.setAttribute("aria-label", "Edit draft for " + draft.name);
+    edit.addEventListener("click", () => openCatalogEditor(draft));
+    cell(row, edit);
+    target.append(row);
+  }
+  if (!drafts.length) emptyRow(target, 6, "No matching product drafts.");
+  el("catalog-count").textContent =
+    "Showing " +
+    number(drafts.length) +
+    " of " +
+    number(catalog.drafts.length) +
+    " private drafts";
+}
+
+async function loadCatalog() {
+  catalogFresh = false;
+  try {
+    const { response, data } = await api("GET", undefined, "catalog");
+    if ([401, 403].includes(response.status)) {
+      showLogin("Your session ended. Please sign in again.");
+      return false;
+    }
+    if (
+      !response.ok ||
+      data?.success !== true ||
+      data.draft_mode !== true ||
+      !Array.isArray(data.drafts) ||
+      !Array.isArray(data.colours)
+    ) {
+      throw new Error("Draft catalogue unavailable");
+    }
+    catalog = data;
+    catalogFresh = true;
+    renderCatalog();
+    return true;
+  } catch {
+    catalogNotice(
+      "Could not load product drafts. Refresh data before editing.",
+      true,
+    );
+    return false;
+  }
+}
+
+function closeCatalogEditor() {
+  catalogEditor = null;
+  if (el("catalog-dialog").open) el("catalog-dialog").close();
+  el("catalog-colours").replaceChildren();
+  el("catalog-default").replaceChildren();
+  el("catalog-error").textContent = "";
+  for (const id of [
+    "catalog-id",
+    "catalog-name",
+    "catalog-category",
+    "catalog-price",
+    "catalog-image",
+    "catalog-description",
+  ])
+    el(id).value = "";
+}
+
+function chosenColours() {
+  return [...el("catalog-colours").querySelectorAll("input:checked")].map(
+    (input) => input.value,
+  );
+}
+
+function syncDefaultColour(preferred = el("catalog-default").value) {
+  const ids = chosenColours();
+  const select = el("catalog-default");
+  select.replaceChildren();
+  const prompt = node("option", "Choose main colour");
+  prompt.value = "";
+  select.append(prompt);
+  for (const colour of catalog.colours.filter((c) => ids.includes(c.id))) {
+    const option = node("option", colour.name);
+    option.value = colour.id;
+    select.append(option);
+  }
+  select.value = ids.includes(preferred) ? preferred : ids[0] || "";
+}
+
+function openCatalogEditor(draft = null) {
+  if (busy || !catalogFresh || !catalog) return;
+  catalogEditor = { id: draft?.id || "", revision: draft?.revision || 0 };
+  catalogIdEdited = Boolean(draft);
+  el("catalog-dialog-title").textContent = draft
+    ? "Edit product draft"
+    : "New product";
+  el("catalog-id").value = draft?.id || "";
+  el("catalog-id").readOnly = Boolean(draft);
+  el("catalog-name").value = draft?.name || "";
+  el("catalog-category").value = draft?.category || "";
+  el("catalog-price").value = Number.isInteger(draft?.price)
+    ? (draft.price / 100).toFixed(2)
+    : "";
+  el("catalog-image").value = draft?.image || "";
+  el("catalog-description").value = draft?.description || "";
+  el("catalog-error").textContent = "";
+  catalogNotice("");
+  const categories = [
+    ...new Set([
+      "Vases",
+      "Trays",
+      "Tealights",
+      "Pets",
+      "Lighting",
+      "Planters",
+      "Candles",
+      ...catalog.drafts.map((d) => d.category).filter(Boolean),
+    ]),
+  ];
+  el("catalog-categories").replaceChildren();
+  for (const category of categories) {
+    const option = node("option");
+    option.value = category;
+    el("catalog-categories").append(option);
+  }
+  el("catalog-colours").replaceChildren();
+  for (const colour of catalog.colours) {
+    const label = node("label", null, "colour-choice");
+    const input = node("input");
+    input.type = "checkbox";
+    input.value = colour.id;
+    input.checked = (draft?.colour_ids || []).includes(colour.id);
+    input.addEventListener("change", () => syncDefaultColour());
+    const swatch = node("span", null, "colour-swatch");
+    if (/^#[a-f0-9]{6}$/i.test(colour.hex || ""))
+      swatch.style.backgroundColor = colour.hex;
+    swatch.setAttribute("aria-hidden", "true");
+    label.append(input, swatch, node("span", colour.name));
+    el("catalog-colours").append(label);
+  }
+  syncDefaultColour(draft?.default_colour_id || "");
+  el("catalog-dialog").showModal();
+  el("catalog-name").focus();
+}
+
+el("catalog-add").addEventListener("click", () => openCatalogEditor());
+el("catalog-search").addEventListener("input", renderCatalog);
+el("catalog-id").addEventListener("input", () => {
+  catalogIdEdited = true;
+});
+el("catalog-name").addEventListener("input", () => {
+  if (!catalogEditor || catalogEditor.revision !== 0 || catalogIdEdited) return;
+  el("catalog-id").value = el("catalog-name")
+    .value.toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+});
+el("catalog-cancel").addEventListener("click", () => {
+  if (!busy) closeCatalogEditor();
+});
+el("catalog-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  if (!busy) closeCatalogEditor();
+});
+
+el("catalog-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (busy || !catalogFresh || !catalogEditor) return;
+  const rawPrice = el("catalog-price").value.trim();
+  const id = catalogEditor.revision
+    ? catalogEditor.id
+    : el("catalog-id").value.trim();
+  const colours = chosenColours();
+  const image = el("catalog-image").value.trim();
+  if (
+    !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id) ||
+    !/^\d{1,5}(?:\.\d{1,2})?$/.test(rawPrice) ||
+    Number(rawPrice) < 0.01 ||
+    Number(rawPrice) > 10000 ||
+    !colours.length ||
+    !colours.includes(el("catalog-default").value)
+  ) {
+    el("catalog-error").textContent =
+      "Check the product ID, price and colour selection.";
+    return;
+  }
+  if (image && !localImage(image)) {
+    el("catalog-error").textContent =
+      "Use an existing image/ path or leave the photo blank.";
+    return;
+  }
+  const [whole, fraction = ""] = rawPrice.split(".");
+  const draft = {
+    action: "catalog_save",
+    id,
+    expected_revision: catalogEditor.revision,
+    name: el("catalog-name").value.trim(),
+    category: el("catalog-category").value.trim(),
+    price: Number(whole) * 100 + Number(fraction.padEnd(2, "0")),
+    default_colour_id: el("catalog-default").value,
+    colour_ids: colours,
+    image,
+    description: el("catalog-description").value.trim(),
+  };
+  if (draft.name.length < 2 || draft.category.length < 2) {
+    el("catalog-error").textContent = "Enter the product name and collection.";
+    return;
+  }
+  setBusy(true);
+  el("catalog-save").textContent = "Saving…";
+  el("catalog-error").textContent = "";
+  try {
+    const { response, data } = await api("POST", draft);
+    if ([401, 403].includes(response.status)) {
+      showLogin(
+        "Your session ended or access was denied. Please sign in again.",
+      );
+      return;
+    }
+    if (response.status === 400 && data?.success === false) {
+      el("catalog-error").textContent =
+        typeof data.error === "string"
+          ? data.error
+          : "Check the product details.";
+      return;
+    }
+    closeCatalogEditor();
+    const refreshed = await loadCatalog();
+    if (dashboard) {
+      if (
+        response.ok &&
+        data?.success === true &&
+        data.draft_mode === true &&
+        data.id === id &&
+        data.revision === draft.expected_revision + 1
+      ) {
+        catalogNotice(
+          draft.name +
+            " saved as a private draft." +
+            (refreshed ? "" : " Refresh to see it."),
+          !refreshed,
+        );
+      } else {
+        const message =
+          data?.code === "draft_exists"
+            ? "That product ID already exists."
+            : data?.code === "draft_changed"
+              ? "This draft changed since you opened it."
+              : "Could not confirm the draft save.";
+        catalogNotice(
+          message +
+            " " +
+            (refreshed
+              ? " Review the latest drafts before trying again."
+              : "Refresh data before trying again."),
+          true,
+        );
+      }
+    }
+  } catch {
+    closeCatalogEditor();
+    const refreshed = await loadCatalog();
+    if (dashboard)
+      catalogNotice(
+        "Could not confirm the draft save. " +
+          (refreshed
+            ? "Check the current draft before retrying."
+            : "Refresh data before retrying."),
+        true,
+      );
+  } finally {
+    el("catalog-save").textContent = "Save draft";
     setBusy(false);
   }
 });

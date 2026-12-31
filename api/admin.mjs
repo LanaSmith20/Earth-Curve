@@ -97,6 +97,32 @@ export async function GET(request) {
   if (!token) return fail("Please sign in.", 401);
   try {
     const cfg = config();
+    if (new URL(request.url).searchParams.get("view") === "catalog") {
+      const response = await supabase(
+        cfg,
+        "/rest/v1/rpc/earth_curve_admin_catalog_drafts",
+        {},
+        token,
+      );
+      if ([401, 403].includes(response.status)) {
+        return fail(
+          "Your session has expired or access was denied.",
+          401,
+          true,
+        );
+      }
+      if (!response.ok) throw new Error("Draft catalogue unavailable");
+      const data = await response.json();
+      if (
+        data?.success !== true ||
+        data.draft_mode !== true ||
+        !Array.isArray(data.drafts) ||
+        !Array.isArray(data.colours)
+      ) {
+        throw new Error("Invalid draft catalogue response");
+      }
+      return json(data);
+    }
     // Supabase validates the signed JWT and the RPC rechecks the admin allowlist.
     const response = await supabase(
       cfg,
@@ -306,6 +332,112 @@ async function updateOrder(request, body) {
   }
 }
 
+// Save private catalogue drafts only, never live products or stock.
+async function saveDraft(request, body) {
+  const token = sessionToken(request);
+  if (!token) return fail("Please sign in.", 401);
+  if (
+    typeof body.id !== "string" ||
+    !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(body.id) ||
+    !Number.isInteger(body.expected_revision) ||
+    body.expected_revision < 0 ||
+    body.expected_revision >= 2147483647 ||
+    typeof body.name !== "string" ||
+    body.name.trim().length < 2 ||
+    body.name.length > 120 ||
+    typeof body.category !== "string" ||
+    body.category.trim().length < 2 ||
+    body.category.length > 70 ||
+    !Number.isInteger(body.price) ||
+    body.price < 1 ||
+    body.price > 1000000 ||
+    typeof body.default_colour_id !== "string" ||
+    body.default_colour_id.length > 80 ||
+    !Array.isArray(body.colour_ids) ||
+    body.colour_ids.length < 1 ||
+    body.colour_ids.length > 30 ||
+    body.colour_ids.some(
+      (c) => typeof c !== "string" || c.length < 1 || c.length > 80,
+    ) ||
+    new Set(body.colour_ids).size !== body.colour_ids.length ||
+    !body.colour_ids.includes(body.default_colour_id) ||
+    typeof body.image !== "string" ||
+    body.image.length > 240 ||
+    typeof body.description !== "string" ||
+    body.description.length > 4000
+  ) {
+    return fail("Check the product details, price and colour selection.", 400);
+  }
+  try {
+    const response = await supabase(
+      config(),
+      "/rest/v1/rpc/earth_curve_admin_save_catalog_draft",
+      {
+        p_id: body.id,
+        p_expected_revision: body.expected_revision,
+        p_name: body.name,
+        p_category: body.category,
+        p_price: body.price,
+        p_default_colour_id: body.default_colour_id,
+        p_colour_ids: body.colour_ids,
+        p_image: body.image,
+        p_description: body.description,
+      },
+      token,
+    );
+    if ([401, 403].includes(response.status)) {
+      return fail("Your session has expired or access was denied.", 401, true);
+    }
+    if (!response.ok) throw new Error("Draft save unavailable");
+    const data = await response.json();
+    if (data?.draft_mode !== true) throw new Error("Unexpected draft response");
+    if (data.success === false) {
+      const problems = {
+        invalid_draft: [400, "Check the name, ID, collection and price."],
+        invalid_colours: [400, "Select valid colours and a default colour."],
+        invalid_image: [
+          400,
+          "Use a local image/ photo path or leave it blank.",
+        ],
+        draft_exists: [409, "This product ID already exists."],
+        draft_changed: [409, "This draft has changed. Reload before editing."],
+        draft_not_found: [404, "This draft no longer exists."],
+      };
+      const problem = Object.hasOwn(problems, data.code)
+        ? problems[data.code]
+        : null;
+      if (!problem) throw new Error("Unexpected draft response");
+      return json(
+        {
+          success: false,
+          draft_mode: true,
+          code: data.code,
+          error: problem[1],
+        },
+        problem[0],
+      );
+    }
+    if (
+      data.success !== true ||
+      data.id !== body.id ||
+      data.revision !== body.expected_revision + 1
+    ) {
+      throw new Error("Unexpected draft save");
+    }
+    return json({
+      success: true,
+      draft_mode: true,
+      id: data.id,
+      revision: data.revision,
+    });
+  } catch {
+    return fail(
+      "Could not confirm the draft save. Refresh before retrying.",
+      503,
+    );
+  }
+}
+
 export async function POST(request) {
   // Reject third-party login, logout, stock and order changes.
   if (
@@ -335,6 +467,7 @@ export async function POST(request) {
 
   if (body?.action === "stock_update") return updateStock(request, body);
   if (body?.action === "order_update") return updateOrder(request, body);
+  if (body?.action === "catalog_save") return saveDraft(request, body);
 
   if (body?.action === "logout") {
     try {
